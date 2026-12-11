@@ -208,34 +208,51 @@ def _register_openapi_cases() -> None:
             description="Generate API test cases from an OpenAPI/Swagger spec (JSON or YAML).",
             group="qa",
             properties=[
-                NodeProperty(name="specUrl", display_name="Spec URL", type="string", default=""),
+                NodeProperty(
+                    name="specUrl",
+                    display_name="Spec URL",
+                    type="string",
+                    default="",
+                    description=(
+                        "URL к OpenAPI/Swagger (JSON или YAML). "
+                        "Пример: https://petstore3.swagger.io/api/v3/openapi.json"
+                    ),
+                ),
                 NodeProperty(
                     name="spec",
                     display_name="Spec (JSON/YAML)",
                     type="code",
                     default="",
                     rows=10,
-                    description="Used when Spec URL is empty.",
+                    description="Спецификация, если URL пуст. Пример: вставьте JSON/YAML OpenAPI.",
                 ),
                 NodeProperty(
                     name="baseUrl",
                     display_name="Base URL",
                     type="string",
                     default="https://api.example.com",
+                    description="Базовый URL для запросов. Пример: https://api.example.com",
                 ),
                 NodeProperty(
                     name="include",
                     display_name="Path filter",
                     type="string",
                     default="",
-                    description="Only paths containing this substring.",
+                    description="Оставить только пути с подстрокой. Пример: /users",
                 ),
-                NodeProperty(name="maxCases", display_name="Max cases", type="number", default=50),
+                NodeProperty(
+                    name="maxCases",
+                    display_name="Max cases",
+                    type="number",
+                    default=50,
+                    description="Максимум кейсов. Пример: 50",
+                ),
                 NodeProperty(
                     name="includeDeprecated",
                     display_name="Include deprecated operations",
                     type="boolean",
                     default=False,
+                    description="Включать deprecated-операции. Пример: false",
                 ),
             ],
             execute=execute,
@@ -293,7 +310,7 @@ def _register_test_plan() -> None:
                 )
 
             requirements = str(context.params.get("requirements") or "")
-            sample = [item.json for item in context.input[:100]]
+            sample = [item.json for item in context.input]
             system = (
                 "You are a senior QA engineer. Produce a compact, executable API test plan as JSON. "
                 "Return only JSON with keys: title, objective, scope, risks, cases. "
@@ -310,6 +327,19 @@ def _register_test_plan() -> None:
                 },
                 ensure_ascii=False,
             )
+            def on_event(event: dict[str, Any]) -> None:
+                if context.emit:
+                    context.emit(
+                        {
+                            "type": "ai",
+                            "stage": event.get("stage") or "test-plan",
+                            "kind": event.get("kind") or "status",
+                            "text": event.get("text") or "",
+                            "ts": event.get("ts"),
+                            "elapsedMs": event.get("elapsedMs"),
+                        }
+                    )
+
             try:
                 plan = await ask_json(
                     settings,
@@ -317,6 +347,7 @@ def _register_test_plan() -> None:
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
+                    on_event=on_event,
                 )
                 if not isinstance(plan, dict):
                     raise ValueError("LLM returned a non-object JSON payload")
@@ -351,12 +382,14 @@ def _register_test_plan() -> None:
                         {"label": "Template (offline)", "value": "template"},
                         {"label": "LLM (OpenAI-compatible)", "value": "llm"},
                     ],
+                    description="template — офлайн-шаблон; llm — генерация моделью. Пример: llm",
                 ),
                 NodeProperty(
                     name="title",
                     display_name="Plan title",
                     type="string",
                     default="API test plan",
+                    description="Название плана. Пример: Petstore API test plan",
                 ),
                 NodeProperty(
                     name="requirements",
@@ -364,8 +397,18 @@ def _register_test_plan() -> None:
                     type="text",
                     default="",
                     rows=5,
+                    description=(
+                        'Требования/контекст для LLM. Пример: "Проверить CRUD питомцев '
+                        'и валидацию обязательных полей"'
+                    ),
                 ),
-                NodeProperty(name="maxCases", display_name="Max cases", type="number", default=40),
+                NodeProperty(
+                    name="maxCases",
+                    display_name="Max cases",
+                    type="number",
+                    default=40,
+                    description="Максимум кейсов. Пример: 40",
+                ),
                 NodeProperty(
                     name="provider",
                     display_name="LLM provider",
@@ -378,6 +421,7 @@ def _register_test_plan() -> None:
                         {"label": "Anthropic Claude API (API key)", "value": "anthropic"},
                         {"label": "OpenAI-compatible API (GPT, local)", "value": "openai"},
                     ],
+                    description="Провайдер модели. Пример: opencode",
                 ),
                 NodeProperty(
                     name="credentialId",
@@ -385,22 +429,47 @@ def _register_test_plan() -> None:
                     type="credential",
                     credential_type="ai",
                     default="",
+                    description="Credential с ключом API. Пример: DeepSeek (apiKey sk-...)",
                 ),
-                NodeProperty(name="baseUrl", display_name="OpenAI base URL", type="string", default=""),
+                NodeProperty(
+                    name="baseUrl",
+                    display_name="OpenAI base URL",
+                    type="string",
+                    default="",
+                    description=(
+                        "Только для OpenAI-совместимого провайдера. "
+                        "Пример: http://localhost:11434/v1"
+                    ),
+                ),
                 NodeProperty(
                     name="model",
                     display_name="Model",
                     type="string",
                     default="",
-                    description="For opencode: provider/model, e.g. opencode/deepseek-v4.1-flash-free.",
+                    description="Модель. Пример: opencode-go/deepseek-v4.1-flash",
                 ),
-                NodeProperty(name="agent", display_name="opencode agent", type="string", default=""),
-                NodeProperty(name="opencodeBin", display_name="opencode binary", type="string", default=""),
+                NodeProperty(
+                    name="agent",
+                    display_name="opencode agent",
+                    type="string",
+                    default="",
+                    description="Пример: plan (read-only) или build.",
+                ),
+                NodeProperty(
+                    name="opencodeBin",
+                    display_name="opencode binary",
+                    type="string",
+                    default="",
+                    description=(
+                        "Пример: C:\\Users\\<user>\\AppData\\Roaming\\npm\\opencode.cmd"
+                    ),
+                ),
                 NodeProperty(
                     name="fallbackToTemplate",
                     display_name="Fallback to template on LLM error",
                     type="boolean",
                     default=True,
+                    description="При ошибке LLM вернуть шаблон. Пример: true",
                 ),
             ],
             execute=execute,
@@ -562,10 +631,33 @@ def _register_run_collection() -> None:
                     type="string",
                     default="./postman/collection.yaml",
                     required=True,
+                    description=(
+                        "Путь к коллекции или ID. Пример: examples/postman/smoke.collection.json"
+                    ),
                 ),
-                NodeProperty(name="environment", display_name="Environment path", type="string", default=""),
-                NodeProperty(name="extraArgs", display_name="Extra CLI args", type="string", default=""),
-                NodeProperty(name="timeoutSeconds", display_name="Timeout (sec)", type="number", default=600),
+                NodeProperty(
+                    name="environment",
+                    display_name="Environment path",
+                    type="string",
+                    default="",
+                    description="Путь к environment. Пример: ./postman/env.json",
+                ),
+                NodeProperty(
+                    name="extraArgs",
+                    display_name="Extra CLI args",
+                    type="string",
+                    default="",
+                    description=(
+                        "Доп. аргументы CLI. Пример: --env-var baseUrl=https://api.example.com"
+                    ),
+                ),
+                NodeProperty(
+                    name="timeoutSeconds",
+                    display_name="Timeout (sec)",
+                    type="number",
+                    default=600,
+                    description="Таймаут прогона в секундах. Пример: 600",
+                ),
                 NodeProperty(
                     name="runner",
                     display_name="Runner",
@@ -576,26 +668,28 @@ def _register_run_collection() -> None:
                         {"label": "Newman (no login)", "value": "newman"},
                         {"label": "Postman CLI (login required for --output)", "value": "postman"},
                     ],
+                    description="Раннер: auto, newman или postman. Пример: newman",
                 ),
                 NodeProperty(
                     name="newmanBin",
                     display_name="Newman binary",
                     type="string",
                     default="",
-                    description="Defaults to NEWMAN_BIN or 'newman'.",
+                    description="По умолчанию NEWMAN_BIN или 'newman'. Пример: newman",
                 ),
                 NodeProperty(
                     name="postmanBin",
                     display_name="Postman binary",
                     type="string",
                     default="",
-                    description="Defaults to POSTMAN_BIN or 'postman'.",
+                    description="По умолчанию POSTMAN_BIN или 'postman'. Пример: postman",
                 ),
                 NodeProperty(
                     name="failOnTestFailure",
                     display_name="Fail workflow on test failures",
                     type="boolean",
                     default=False,
+                    description="true — падать при failed-тестах; false — продолжить. Пример: false",
                 ),
             ],
             execute=execute,
@@ -851,7 +945,13 @@ def _register_report() -> None:
             description="Render a Markdown/HTML report from test results and analysis.",
             group="qa",
             properties=[
-                NodeProperty(name="title", display_name="Report title", type="string", default="QA report"),
+                NodeProperty(
+                    name="title",
+                    display_name="Report title",
+                    type="string",
+                    default="QA report",
+                    description="Заголовок отчёта. Пример: QA report: nightly",
+                ),
             ],
             execute=execute,
         )

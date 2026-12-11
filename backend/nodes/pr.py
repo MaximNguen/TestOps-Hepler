@@ -1,0 +1,1304 @@
+from __future__ import annotations
+
+import asyncio
+import html as html_module
+import json
+import os
+import shlex
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from engine.registry import register as register_node
+from engine.types import Item, NodeContext, NodeDefinition, NodeProperty
+
+from .ai import _provider_properties
+from .ai_backend import ask_json, ask_text, resolve_ai_settings
+from .analysis import analyze
+
+GITHUB_API = "https://api.github.com"
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None or value == "":
+        return default
+    return str(value).lower() in ("1", "true", "yes", "on")
+
+
+def _merged_input(context: NodeContext) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for item in context.input or []:
+        if isinstance(item.json, dict):
+            merged.update(item.json)
+    return merged
+
+
+def _project_root(context: NodeContext, params: dict[str, Any]) -> Path:
+    configured = str(params.get("projectRoot") or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    env_root = str(context.env.get("PROJECT_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _emit_event(context: NodeContext, stage: str, kind: str, text: str, **extra: Any) -> None:
+    if not context.emit:
+        return
+    context.emit(
+        {
+            "type": "ai",
+            "stage": stage,
+            "kind": kind,
+            "text": text,
+            "ts": extra.pop("ts", datetime.now(timezone.utc).isoformat()),
+            **extra,
+        }
+    )
+
+
+def _ai_bridge(context: NodeContext, stage: str) -> Callable[[dict[str, Any]], None]:
+    def on_event(event: dict[str, Any]) -> None:
+        if not context.emit:
+            return
+        context.emit(
+            {
+                "type": "ai",
+                "stage": event.get("stage") or stage,
+                "kind": event.get("kind") or "status",
+                "text": event.get("text") or "",
+                "ts": event.get("ts"),
+                "elapsedMs": event.get("elapsedMs"),
+            }
+        )
+
+    return on_event
+
+
+def _ai_available(settings: Any) -> bool:
+    if settings.provider == "opencode":
+        return True
+    return bool(getattr(settings, "api_key", ""))
+
+
+async def _run_command_stream(
+    command: list[str],
+    *,
+    cwd: Path | None,
+    timeout: float,
+    on_line: Callable[[str, str], None] | None = None,
+) -> tuple[int, str, str]:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=str(cwd) if cwd else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    async def reader(stream: Any, sink: list[str], channel: str) -> None:
+        if stream is None:
+            return
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            text = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if not text:
+                continue
+            sink.append(text)
+            if on_line:
+                try:
+                    on_line(channel, text)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    tasks = [asyncio.create_task(reader(process.stdout, stdout_lines, "stdout"))]
+    if process.stderr is not None:
+        tasks.append(asyncio.create_task(reader(process.stderr, stderr_lines, "stderr")))
+    try:
+        if timeout and timeout > 0:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+        else:
+            await asyncio.gather(*tasks)
+        code = await process.wait()
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise ValueError(f"command timed out after {timeout} seconds") from None
+    except asyncio.CancelledError:
+        process.kill()
+        await process.wait()
+        raise
+    return code, "\n".join(stdout_lines), "\n".join(stderr_lines)
+
+
+def _parse_junit(xml_text: str) -> list[dict[str, Any]]:
+    root = ET.fromstring(xml_text)
+    tests: list[dict[str, Any]] = []
+    for case in root.iter("testcase"):
+        name = case.get("name") or "test"
+        classname = case.get("classname")
+        full_name = f"{classname}::{name}" if classname else name
+        failure = case.find("failure")
+        error = case.find("error")
+        skipped = case.find("skipped")
+        passed = failure is None and error is None and skipped is None
+        message = None
+        for node in (failure, error):
+            if node is not None:
+                message = node.get("message") or (node.text or "").strip()
+                break
+        duration = case.get("time")
+        try:
+            duration_value = float(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            duration_value = None
+        tests.append(
+            {
+                "name": full_name,
+                "method": None,
+                "url": "",
+                "status": None,
+                "passed": passed,
+                "skipped": skipped is not None,
+                "error": message,
+                "assertions": [],
+                "duration": duration_value,
+            }
+        )
+    return tests
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --------------------------------------------------------------------------- #
+# pr.context
+# --------------------------------------------------------------------------- #
+
+
+async def _git(
+    repo: Path, args: list[str], timeout: float = 0
+) -> tuple[int, str, str]:
+    return await _run_command_stream(
+        ["git", "-C", str(repo), *args], cwd=None, timeout=timeout
+    )
+
+
+def _files_from_diff(diff_text: str) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    current: dict[str, Any] | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            path = parts[3] if len(parts) >= 4 else ""
+            if path.startswith("b/"):
+                path = path[2:]
+            current = {"status": "M", "path": path} if path else None
+            if current is not None and path not in seen:
+                seen.add(path)
+                files.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith("new file mode"):
+            current["status"] = "A"
+        elif line.startswith("deleted file mode"):
+            current["status"] = "D"
+    return files
+
+
+def _title_from_description(description: str, base_ref: str, head_ref: str) -> str:
+    for line in description.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            return stripped[2:].strip()
+    return f"Local diff {base_ref}...{head_ref or 'working tree'}"
+
+
+async def _local_pr_context(
+    repo: Path,
+    base_ref: str,
+    head_ref: str,
+    description_file: str,
+    diff_file: str,
+    max_diff_chars: int,
+) -> dict[str, Any]:
+    if not repo.exists():
+        raise ValueError(f"Local repository path does not exist: {repo}")
+
+    if description_file:
+        description = Path(description_file).read_text(encoding="utf-8", errors="replace")
+    elif diff_file:
+        description = ""
+    else:
+        code, out, _ = await _git(repo, ["log", "-1", "--format=%B", head_ref or "HEAD"])
+        description = out.strip() if code == 0 else ""
+
+    if diff_file:
+        diff_text = Path(diff_file).read_text(encoding="utf-8", errors="replace")
+        files = _files_from_diff(diff_text)
+        stat_out = ""
+        current_ref = ""
+    else:
+        diff_args = ["diff", f"{base_ref}...{head_ref}"] if head_ref else ["diff", base_ref]
+        code, out, err = await _git(repo, diff_args)
+        if code != 0:
+            raise ValueError(f"git diff failed: {err or out}")
+        diff_text = out
+
+        stat_code, stat_out, _ = await _git(repo, ["diff", "--stat", base_ref])
+        name_code, name_out, _ = await _git(
+            repo,
+            ["diff", "--name-status", f"{base_ref}...{head_ref}"]
+            if head_ref
+            else ["diff", "--name-status", base_ref],
+        )
+
+        files = []
+        if name_code == 0:
+            for line in name_out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    files.append({"status": parts[0], "path": parts[-1]})
+
+        if not head_ref:
+            code, others, _ = await _git(repo, ["ls-files", "--others", "--exclude-standard"])
+            if code == 0 and others.strip():
+                blocks = [diff_text] if diff_text else []
+                known = {entry.get("path") for entry in files}
+                for relative in others.splitlines():
+                    relative = relative.strip()
+                    if not relative or relative in known:
+                        continue
+                    candidate = repo / relative
+                    if not candidate.is_file():
+                        continue
+                    try:
+                        content = candidate.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "\x00" in content:
+                        continue
+                    body = "\n".join(f"+{line}" for line in content.splitlines())
+                    blocks.append(
+                        f"diff --git a/{relative} b/{relative}\n"
+                        "new file mode 100644\n--- /dev/null\n"
+                        f"+++ b/{relative}\n{body}"
+                    )
+                    files.append({"status": "A", "path": relative})
+                diff_text = "\n".join(blocks)
+
+        _, current_ref, _ = await _git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+
+    if max_diff_chars and max_diff_chars > 0:
+        truncated = len(diff_text) > max_diff_chars
+        diff_text = diff_text[:max_diff_chars]
+    else:
+        truncated = False
+
+    return {
+        "source": "local",
+        "repo": str(repo),
+        "title": _title_from_description(
+            description, base_ref, head_ref or current_ref.strip()
+        ),
+        "description": description,
+        "baseRef": base_ref,
+        "headRef": head_ref or current_ref.strip(),
+        "files": files,
+        "diff": diff_text,
+        "diffTruncated": truncated,
+        "stat": stat_out.strip(),
+        "diffChars": len(diff_text),
+    }
+
+
+async def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "testops-n8n",
+    }
+
+
+async def _github_pr_context(
+    repo: str, number: int, token: str, max_diff_chars: int
+) -> dict[str, Any]:
+    if not repo or not number:
+        raise ValueError("GitHub PR source requires 'repo' (owner/name) and 'prNumber'")
+    if not token:
+        raise ValueError("GitHub PR source requires a token (credential, GITHUB_TOKEN or token field)")
+
+    headers = await _github_headers(token)
+    timeout = None
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        listing = await client.get(f"{GITHUB_API}/repos/{repo}/pulls/{number}", headers=headers)
+        if listing.status_code >= 400:
+            raise ValueError(
+                f"GitHub PR request failed ({listing.status_code}): {listing.text[:500]}"
+            )
+        pr = listing.json()
+
+        files: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            response = await client.get(
+                f"{GITHUB_API}/repos/{repo}/pulls/{number}/files",
+                headers=headers,
+                params={"per_page": 100, "page": page},
+            )
+            if response.status_code >= 400:
+                raise ValueError(
+                    f"GitHub files request failed ({response.status_code}): {response.text[:500]}"
+                )
+            batch = response.json()
+            for entry in batch:
+                files.append(
+                    {
+                        "status": entry.get("status"),
+                        "path": entry.get("filename"),
+                        "additions": entry.get("additions"),
+                        "deletions": entry.get("deletions"),
+                        "patch": entry.get("patch") or "",
+                    }
+                )
+            if len(batch) < 100:
+                break
+            page += 1
+
+        diff_response = await client.get(
+            f"{GITHUB_API}/repos/{repo}/pulls/{number}",
+            headers={**headers, "Accept": "application/vnd.github.v3.diff"},
+        )
+        diff_text = diff_response.text if diff_response.status_code < 400 else ""
+        if not diff_text:
+            diff_text = "\n".join(entry.get("patch") or "" for entry in files)
+
+    if max_diff_chars and max_diff_chars > 0:
+        truncated = len(diff_text) > max_diff_chars
+        diff_text = diff_text[:max_diff_chars]
+    else:
+        truncated = False
+
+    return {
+        "source": "github",
+        "repo": repo,
+        "prNumber": number,
+        "title": pr.get("title") or f"PR #{number}",
+        "description": pr.get("body") or "",
+        "baseRef": (pr.get("base") or {}).get("ref"),
+        "headRef": (pr.get("head") or {}).get("ref"),
+        "files": files,
+        "diff": diff_text,
+        "diffTruncated": truncated,
+        "additions": pr.get("additions"),
+        "deletions": pr.get("deletions"),
+        "changedFiles": pr.get("changed_files"),
+        "url": pr.get("html_url"),
+        "diffChars": len(diff_text),
+    }
+
+
+def _register_pr_context() -> None:
+    async def execute(context: NodeContext) -> dict[str, list[Item]]:
+        params = context.params
+        upstream = _merged_input(context)
+        source = str(params.get("source") or "local").lower()
+        max_diff_chars = _as_int(params.get("maxDiffChars"), 0)
+
+        token = str(params.get("token") or "").strip()
+        credential_id = params.get("credentialId")
+        if credential_id:
+            credential = context.credentials.get(str(credential_id))
+            token = token or str(
+                credential.get("token")
+                or credential.get("apiToken")
+                or credential.get("apiKey")
+                or ""
+            )
+        token = token or str(context.env.get("GITHUB_TOKEN") or "")
+
+        pr_number = _as_int(params.get("prNumber"), 0)
+        if not pr_number:
+            body = upstream.get("body") if isinstance(upstream.get("body"), dict) else upstream
+            pull = body.get("pull_request") if isinstance(body, dict) else None
+            pr_number = _as_int(
+                (pull or {}).get("number") if isinstance(pull, dict) else body.get("number")
+            )
+
+        if source == "github":
+            data = await _github_pr_context(
+                str(params.get("repo") or ""),
+                pr_number,
+                token,
+                max_diff_chars,
+            )
+        else:
+            repo = Path(
+                str(params.get("localPath") or context.env.get("PROJECT_ROOT") or Path.cwd())
+            ).expanduser().resolve()
+            data = await _local_pr_context(
+                repo,
+                str(params.get("baseRef") or "master"),
+                str(params.get("headRef") or ""),
+                str(params.get("descriptionFile") or ""),
+                str(params.get("diffFile") or ""),
+                max_diff_chars,
+            )
+
+        context.log(
+            f"PR context: {data.get('title')} · files={len(data.get('files') or [])} · "
+            f"diff={data.get('diffChars', 0)} chars"
+        )
+        _emit_event(
+            context,
+            "pr",
+            "status",
+            f"Loaded PR context: {data.get('title')} ({len(data.get('files') or [])} files)",
+        )
+        return {"main": [Item(json={**upstream, **data})]}
+
+    register_node(
+        NodeDefinition(
+            type="pr.context",
+            display_name="Read PR / diff",
+            description=(
+                "Load a pull request (GitHub API) or a local git diff as the feature context "
+                "that drives test generation."
+            ),
+            group="trigger",
+            is_trigger=True,
+            properties=[
+                NodeProperty(
+                    name="source",
+                    display_name="Source",
+                    type="options",
+                    default="local",
+                    options=[
+                        {"label": "Local git diff", "value": "local"},
+                        {"label": "GitHub PR (API)", "value": "github"},
+                    ],
+                    description="local — локальный git-дифф; github — PR через API. Пример: local",
+                ),
+                NodeProperty(
+                    name="repo",
+                    display_name="GitHub repo (owner/name)",
+                    type="string",
+                    default="",
+                    description="Только для source=github. Пример: octocat/hello-world",
+                ),
+                NodeProperty(
+                    name="prNumber",
+                    display_name="PR number",
+                    type="number",
+                    default=0,
+                    description="Номер PR. Пример: 42",
+                ),
+                NodeProperty(
+                    name="credentialId",
+                    display_name="GitHub credential",
+                    type="credential",
+                    credential_type="http",
+                    default="",
+                    description="Credential with a token/apiToken field. Falls back to GITHUB_TOKEN.",
+                ),
+                NodeProperty(
+                    name="token",
+                    display_name="Token (optional)",
+                    type="string",
+                    default="",
+                    description="Токен GitHub (лучше через credential). Пример: ghp_xxx",
+                ),
+                NodeProperty(
+                    name="localPath",
+                    display_name="Local repository path",
+                    type="string",
+                    default="",
+                    description="Defaults to PROJECT_ROOT or the current working directory.",
+                ),
+                NodeProperty(
+                    name="baseRef",
+                    display_name="Base ref",
+                    type="string",
+                    default="master",
+                    description="Базовая ветка/коммит для сравнения. Пример: master или origin/main",
+                ),
+                NodeProperty(
+                    name="headRef",
+                    display_name="Head ref (optional)",
+                    type="string",
+                    default="",
+                    description="Empty = current working tree / HEAD.",
+                ),
+                NodeProperty(
+                    name="descriptionFile",
+                    display_name="Description file (optional)",
+                    type="string",
+                    default="",
+                    description="Read the PR description from this file instead of git/API.",
+                ),
+                NodeProperty(
+                    name="diffFile",
+                    display_name="Diff file (optional)",
+                    type="string",
+                    default="",
+                    description="Read the diff from this file instead of git/API.",
+                ),
+                NodeProperty(
+                    name="maxDiffChars",
+                    display_name="Max diff chars",
+                    type="number",
+                    default=0,
+                    description="0 = no limit. Send the full diff to the AI.",
+                ),
+            ],
+            execute=execute,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# qa.generateTestCases
+# --------------------------------------------------------------------------- #
+
+
+def _timeout_property() -> NodeProperty:
+    return NodeProperty(
+        name="timeoutSeconds",
+        display_name="Timeout (sec)",
+        type="number",
+        default=0,
+        description="0 = no limit. The AI may work as long as needed.",
+    )
+
+
+def _register_generate_test_cases() -> None:
+    async def execute(context: NodeContext) -> dict[str, list[Item]]:
+        upstream = _merged_input(context)
+        settings = resolve_ai_settings(context)
+        if not _ai_available(settings):
+            raise ValueError("generateTestCases needs an AI provider or an API key")
+
+        language = str(context.params.get("language") or "ru")
+        max_cases = _as_int(context.params.get("maxTestCases"), 0)
+        extra = str(context.params.get("extraInstructions") or "")
+        max_diff_chars = _as_int(context.params.get("maxDiffChars"), 0)
+        diff_text = str(upstream.get("diff") or "")
+        if max_diff_chars and max_diff_chars > 0:
+            diff_text = diff_text[:max_diff_chars]
+
+        system = (
+            "You are a senior QA engineer. Given a pull request description and its diff, "
+            "produce executable test cases for the new or changed functionality. "
+            "Return ONLY valid JSON with this shape: "
+            '{"summary": string, "risks": [string], '
+            '"testCases": [{"id": string, "title": string, '
+            '"priority": "high|medium|low", "type": "api|ui|unit|integration", '
+            '"preconditions": string, '
+            '"steps": [{"action": string, "data": any, "expected": string}], '
+            '"expected": string}]}. '
+            f"Write human-facing text in language '{language}'. "
+            "Base cases on the actual diff, not on guesses. Cover happy paths, validation, "
+            "error handling and edge cases introduced by the change."
+        )
+        if max_cases > 0:
+            system += f" Return at most {max_cases} test cases."
+        if extra:
+            system += f" Additional instructions: {extra}"
+
+        user = json.dumps(
+            {
+                "pr": {
+                    "title": upstream.get("title"),
+                    "description": upstream.get("description"),
+                    "baseRef": upstream.get("baseRef"),
+                    "headRef": upstream.get("headRef"),
+                    "files": [entry.get("path") for entry in upstream.get("files") or []],
+                },
+                "diff": diff_text,
+            },
+            ensure_ascii=False,
+        )
+
+        payload = await ask_json(
+            settings,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            on_event=_ai_bridge(context, "test-cases"),
+        )
+
+        if isinstance(payload, list):
+            test_cases = payload
+            summary = ""
+            risks: list[Any] = []
+        elif isinstance(payload, dict):
+            test_cases = payload.get("testCases") or payload.get("test_cases") or payload.get("cases") or []
+            summary = str(payload.get("summary") or "")
+            risks = payload.get("risks") or []
+        else:
+            raise ValueError(f"AI returned an unexpected test case payload: {str(payload)[:400]}")
+
+        if not isinstance(test_cases, list) or not test_cases:
+            raise ValueError("AI returned no test cases")
+
+        context.log(f"Сгенерировано тест-кейсов: {len(test_cases)}")
+        _emit_event(context, "test-cases", "done", f"Generated {len(test_cases)} test case(s)")
+        compact = {key: value for key, value in upstream.items() if key not in ("diff", "patch")}
+        return {
+            "main": [
+                Item(
+                    json={
+                        **compact,
+                        "testCases": test_cases,
+                        "testCaseSummary": summary,
+                        "testCaseRisks": risks,
+                        "testCasesProvider": settings.provider,
+                        "testCasesModel": settings.model,
+                    }
+                )
+            ]
+        }
+
+    register_node(
+        NodeDefinition(
+            type="qa.generateTestCases",
+            display_name="AI: generate test cases",
+            description="Ask the AI to write test cases for the PR/feature described by upstream data.",
+            group="qa",
+            properties=[
+                *_provider_properties(),
+                NodeProperty(
+                    name="language",
+                    display_name="Language",
+                    type="options",
+                    default="ru",
+                    options=[
+                        {"label": "Russian", "value": "ru"},
+                        {"label": "English", "value": "en"},
+                    ],
+                    description="Язык тест-кейсов. Пример: ru",
+                ),
+                NodeProperty(
+                    name="maxTestCases",
+                    display_name="Max test cases (0 = all)",
+                    type="number",
+                    default=0,
+                    description="0 — без лимита. Пример: 20",
+                ),
+                NodeProperty(
+                    name="maxDiffChars",
+                    display_name="Max diff chars (0 = all)",
+                    type="number",
+                    default=0,
+                    description="0 — отправить весь дифф. Пример: 200000",
+                ),
+                NodeProperty(
+                    name="extraInstructions",
+                    display_name="Extra instructions",
+                    type="text",
+                    default="",
+                    rows=4,
+                    description=(
+                        "Доп. указания модели. Пример: Сфокусируйся на валидации полей."
+                    ),
+                ),
+                _timeout_property(),
+            ],
+            execute=execute,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# qa.generateAutotests
+# --------------------------------------------------------------------------- #
+
+
+def _safe_target(base: Path, relative: str) -> Path:
+    candidate = (base / relative).resolve()
+    if base.resolve() != candidate and base.resolve() not in candidate.parents:
+        raise ValueError(f"Autotest path escapes testsDir: {relative}")
+    return candidate
+
+
+def _register_generate_autotests() -> None:
+    async def execute(context: NodeContext) -> dict[str, list[Item]]:
+        upstream = _merged_input(context)
+        settings = resolve_ai_settings(context)
+        if not _ai_available(settings):
+            raise ValueError("generateAutotests needs an AI provider or an API key")
+
+        test_cases = upstream.get("testCases") or []
+        if not isinstance(test_cases, list) or not test_cases:
+            raise ValueError("generateAutotests requires 'testCases' from the previous node")
+
+        framework = str(context.params.get("framework") or "pytest")
+        language = str(context.params.get("language") or "python")
+        tests_dir_raw = str(context.params.get("testsDir") or "tests/generated")
+        project_root = _project_root(context, context.params)
+        base = Path(tests_dir_raw)
+        if not base.is_absolute():
+            base = project_root / base
+        base = base.resolve()
+        extra = str(context.params.get("extraInstructions") or "")
+
+        system = (
+            "You are a senior test automation engineer. Write runnable autotests that implement "
+            "the provided test cases. Return ONLY valid JSON with this shape: "
+            '{"files": [{"path": string, "content": string}], "notes": [string]}. '
+            f"Framework: {framework}. Language: {language}. "
+            f"Each file path must be relative to the output directory '{tests_dir_raw}'. "
+            "Never return absolute paths and never use '..'. "
+            "Write complete files including imports. Tests must be self-contained and runnable. "
+            "Do not include explanations outside the JSON."
+        )
+        if extra:
+            system += f" Additional instructions: {extra}"
+
+        user = json.dumps(
+            {
+                "framework": framework,
+                "language": language,
+                "outputDirectory": tests_dir_raw,
+                "projectRoot": str(project_root),
+                "feature": {
+                    "title": upstream.get("title"),
+                    "description": upstream.get("description"),
+                    "files": [entry.get("path") for entry in upstream.get("files") or []],
+                },
+                "testCases": test_cases,
+            },
+            ensure_ascii=False,
+        )
+
+        payload = await ask_json(
+            settings,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            on_event=_ai_bridge(context, "autotests"),
+        )
+
+        files = payload.get("files") if isinstance(payload, dict) else None
+        notes = payload.get("notes") if isinstance(payload, dict) else None
+        if not isinstance(files, list) or not files:
+            raise ValueError(f"AI returned no autotest files: {str(payload)[:400]}")
+
+        if _as_bool(context.params.get("cleanFirst"), False) and base.exists():
+            for existing in base.rglob("*"):
+                if existing.is_file() and existing.suffix in (".py", ".js", ".ts", ".json"):
+                    existing.unlink()
+
+        base.mkdir(parents=True, exist_ok=True)
+        written: list[str] = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            relative = str(entry.get("path") or "").strip()
+            content = entry.get("content")
+            if not relative or not isinstance(content, str):
+                continue
+            target = _safe_target(base, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            written.append(str(target.relative_to(project_root)) if target.is_relative_to(project_root) else str(target))
+            _emit_event(context, "autotests", "status", f"wrote {relative} ({len(content)} chars)")
+
+        if not written:
+            raise ValueError("AI response contained no valid files to write")
+
+        context.log(f"Записано файлов автотестов: {len(written)} в {base}")
+        _emit_event(context, "autotests", "done", f"{len(written)} file(s) written to {base}")
+        return {
+            "main": [
+                Item(
+                    json={
+                        **upstream,
+                        "autotestFiles": written,
+                        "autotestNotes": notes or [],
+                        "testsDir": str(base),
+                        "framework": framework,
+                        "autotestsProvider": settings.provider,
+                    }
+                )
+            ]
+        }
+
+    register_node(
+        NodeDefinition(
+            type="qa.generateAutotests",
+            display_name="AI: write autotests",
+            description=(
+                "Ask the AI to implement the test cases as autotests and write them into the "
+                "configured framework folder."
+            ),
+            group="qa",
+            properties=[
+                *_provider_properties(),
+                NodeProperty(
+                    name="framework",
+                    display_name="Framework",
+                    type="options",
+                    default="pytest",
+                    options=[
+                        {"label": "pytest (Python)", "value": "pytest"},
+                        {"label": "Jest (JS/TS)", "value": "jest"},
+                        {"label": "Playwright", "value": "playwright"},
+                        {"label": "Postman/Newman", "value": "postman"},
+                    ],
+                    description="Фреймворк автотестов. Пример: pytest",
+                ),
+                NodeProperty(
+                    name="language",
+                    display_name="Language",
+                    type="string",
+                    default="python",
+                    description="Язык кода автотестов. Пример: python",
+                ),
+                NodeProperty(
+                    name="testsDir",
+                    display_name="Autotests folder",
+                    type="string",
+                    default="tests/generated",
+                    description="Absolute, or relative to projectRoot.",
+                ),
+                NodeProperty(
+                    name="projectRoot",
+                    display_name="Project root",
+                    type="string",
+                    default="",
+                    description="Defaults to PROJECT_ROOT or cwd.",
+                ),
+                NodeProperty(
+                    name="cleanFirst",
+                    display_name="Clean folder before writing",
+                    type="boolean",
+                    default=False,
+                    description="true — удалить старые файлы в папке перед записью. Пример: false",
+                ),
+                NodeProperty(
+                    name="extraInstructions",
+                    display_name="Extra instructions",
+                    type="text",
+                    default="",
+                    rows=4,
+                    description=(
+                        "Доп. указания модели. Пример: Импортируй backend как from nodes.pr import ..."
+                    ),
+                ),
+                _timeout_property(),
+            ],
+            execute=execute,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# qa.runTests
+# --------------------------------------------------------------------------- #
+
+
+def _default_pytest_command(
+    tests_dir: Path, project_root: Path, report_path: Path, extra_args: str
+) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        str(tests_dir),
+        "-q",
+        f"--junitxml={report_path}",
+    ]
+    if extra_args:
+        command.extend(shlex.split(extra_args, posix=os.name != "nt"))
+    return command
+
+
+def _register_run_tests() -> None:
+    async def execute(context: NodeContext) -> dict[str, list[Item]]:
+        upstream = _merged_input(context)
+        framework = str(context.params.get("framework") or upstream.get("framework") or "pytest")
+        project_root = _project_root(context, context.params)
+        tests_dir_raw = str(
+            context.params.get("testsDir") or upstream.get("testsDir") or "tests/generated"
+        )
+        tests_dir = Path(tests_dir_raw)
+        if not tests_dir.is_absolute():
+            tests_dir = (project_root / tests_dir).resolve()
+
+        timeout = float(context.params.get("timeoutSeconds") or 0)
+        extra_args = str(context.params.get("extraArgs") or "")
+        command_param = str(context.params.get("command") or "").strip()
+
+        data_dir = Path(context.env.get("DATA_DIR") or (project_root / "data")).resolve()
+        report_dir = data_dir / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_path = report_dir / f"junit-{context.run_id[:12]}.xml"
+
+        if command_param:
+            if os.name == "nt":
+                command = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command_param]
+            else:
+                command = ["bash", "-lc", command_param]
+        else:
+            if framework not in ("pytest", "python"):
+                raise ValueError(
+                    f"No auto command for framework '{framework}'. Set the 'command' parameter."
+                )
+            command = _default_pytest_command(tests_dir, project_root, report_path, extra_args)
+
+        context.log(f"Запуск автотестов: {' '.join(command)}")
+        _emit_event(context, "run", "status", f"Running: {' '.join(command)}")
+
+        def on_line(channel: str, line: str) -> None:
+            _emit_event(context, "run", "output", f"[{channel}] {line}")
+
+        code, stdout, stderr = await _run_command_stream(
+            command, cwd=project_root, timeout=timeout, on_line=on_line
+        )
+
+        tests: list[dict[str, Any]] = []
+        if report_path.exists():
+            try:
+                tests = _parse_junit(report_path.read_text(encoding="utf-8", errors="replace"))
+            except ET.ParseError as error:
+                context.log(f"Не удалось разобрать JUnit отчёт: {error}", "warn")
+
+        if not tests:
+            tests = [
+                {
+                    "name": f"{framework} suite",
+                    "method": None,
+                    "url": "",
+                    "status": None,
+                    "passed": code == 0,
+                    "skipped": False,
+                    "error": None if code == 0 else (stderr[-800:] or stdout[-800:] or f"exit {code}"),
+                    "assertions": [],
+                    "duration": None,
+                }
+            ]
+
+        analysis = analyze(tests)
+        context.log(
+            f"Автотесты завершились с кодом {code}; провалено "
+            f"{analysis['summary']['failed']} из {analysis['summary']['total']}"
+        )
+        _emit_event(
+            context,
+            "run",
+            "done",
+            f"exit={code} passed={analysis['summary']['passed']} "
+            f"failed={analysis['summary']['failed']}",
+        )
+
+        return {
+            "main": [
+                Item(
+                    json={
+                        **upstream,
+                        "tests": tests,
+                        "summary": analysis["summary"],
+                        "analysis": analysis,
+                        "exitCode": code,
+                        "command": command,
+                        "reportPath": str(report_path),
+                        "stdoutTail": stdout[-8000:],
+                        "stderrTail": stderr[-8000:],
+                        "ranAt": _now(),
+                    }
+                )
+            ]
+        }
+
+    register_node(
+        NodeDefinition(
+            type="qa.runTests",
+            display_name="Run autotests",
+            description=(
+                "Execute the generated autotests (pytest auto-detect or a custom command), stream "
+                "live output and parse JUnit results. No timeout when timeoutSeconds=0."
+            ),
+            group="qa",
+            properties=[
+                NodeProperty(
+                    name="framework",
+                    display_name="Framework",
+                    type="options",
+                    default="pytest",
+                    options=[
+                        {"label": "pytest (Python)", "value": "pytest"},
+                        {"label": "Custom command", "value": "custom"},
+                        {"label": "Jest", "value": "jest"},
+                        {"label": "Playwright", "value": "playwright"},
+                    ],
+                    description="pytest запускается авто; для остальных задайте command. Пример: pytest",
+                ),
+                NodeProperty(
+                    name="command",
+                    display_name="Custom command",
+                    type="string",
+                    default="",
+                    description="Overrides auto command. Run through cmd/bash.",
+                ),
+                NodeProperty(
+                    name="testsDir",
+                    display_name="Autotests folder",
+                    type="string",
+                    default="tests/generated",
+                    description="Папка автотестов (абс. или от projectRoot). Пример: tests/generated",
+                ),
+                NodeProperty(
+                    name="projectRoot",
+                    display_name="Project root",
+                    type="string",
+                    default="",
+                    description="Корень проекта. Пример: C:\\projects\\my-api",
+                ),
+                NodeProperty(
+                    name="extraArgs",
+                    display_name="Extra args",
+                    type="string",
+                    default="",
+                    description="Доп. аргументы pytest. Пример: -p no:cacheprovider",
+                ),
+                _timeout_property(),
+            ],
+            execute=execute,
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+# qa.fullReport
+# --------------------------------------------------------------------------- #
+
+
+def _deterministic_report(upstream: dict[str, Any], title: str) -> str:
+    summary = upstream.get("summary") or {}
+    analysis = upstream.get("analysis") or {}
+    tests = upstream.get("tests") or []
+    test_cases = upstream.get("testCases") or []
+    files = upstream.get("autotestFiles") or []
+    lines = [f"# {title}", ""]
+    if upstream.get("description"):
+        lines.extend(["## Feature", "", str(upstream.get("description")).strip(), ""])
+    lines.extend(
+        [
+            "## Summary",
+            "",
+            f"- Test cases generated: {len(test_cases)}",
+            f"- Autotest files: {len(files)}",
+            f"- Tests run: {summary.get('total', len(tests))}",
+            f"- Passed: {summary.get('passed', 0)}",
+            f"- Failed: {summary.get('failed', 0)}",
+            f"- Exit code: {upstream.get('exitCode')}",
+            "",
+        ]
+    )
+    if test_cases:
+        lines.extend(["## Test cases", "", "| ID | Title | Priority |", "| --- | --- | --- |"])
+        for case in test_cases:
+            lines.append(
+                f"| {case.get('id') or '—'} | {str(case.get('title') or '—').replace('|', '\\|')} | "
+                f"{case.get('priority') or '—'} |"
+            )
+        lines.append("")
+    if files:
+        lines.extend(["## Autotest files", ""])
+        lines.extend(f"- `{entry}`" for entry in files)
+        lines.append("")
+    failed = [test for test in tests if not test.get("passed")]
+    if failed:
+        lines.extend(["## Failed tests", "", "| Test | Error |", "| --- | --- |"])
+        for test in failed:
+            error = str(test.get("error") or "").replace("|", "\\|")[:200]
+            lines.append(f"| {test.get('name')} | {error} |")
+        lines.append("")
+    recommendations = analysis.get("recommendations") or []
+    if recommendations:
+        lines.extend(["## Recommendations", ""])
+        lines.extend(f"- {entry}" for entry in recommendations)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _to_html(markdown: str, title: str) -> str:
+    escaped = html_module.escape(markdown)
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{html_module.escape(title)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:40px auto;"
+        "padding:0 16px;line-height:1.5}pre{white-space:pre-wrap;background:#f6f8fa;"
+        "padding:16px;border-radius:8px}</style></head><body>"
+        f"<pre>{escaped}</pre></body></html>"
+    )
+
+
+def _register_full_report() -> None:
+    async def execute(context: NodeContext) -> dict[str, list[Item]]:
+        upstream = _merged_input(context)
+        title = str(
+            context.params.get("title")
+            or f"QA report: {upstream.get('title') or context.workflow.name}"
+        )
+        language = str(context.params.get("language") or "ru")
+        settings = resolve_ai_settings(context)
+
+        markdown: str
+        ai_used = False
+        if _ai_available(settings):
+            test_cases = upstream.get("testCases") or []
+            tests = upstream.get("tests") or []
+            digest = {
+                "feature": {
+                    "title": upstream.get("title"),
+                    "description": upstream.get("description"),
+                    "baseRef": upstream.get("baseRef"),
+                    "headRef": upstream.get("headRef"),
+                    "files": [entry.get("path") for entry in upstream.get("files") or []],
+                },
+                "testCases": test_cases,
+                "autotestFiles": upstream.get("autotestFiles") or [],
+                "runSummary": upstream.get("summary"),
+                "analysis": {
+                    "shortSummary": (upstream.get("analysis") or {}).get("shortSummary"),
+                    "likelyProblems": (upstream.get("analysis") or {}).get("likelyProblems"),
+                    "recommendations": (upstream.get("analysis") or {}).get("recommendations"),
+                },
+                "exitCode": upstream.get("exitCode"),
+                "command": upstream.get("command"),
+                "tests": [
+                    {"name": test.get("name"), "passed": test.get("passed"), "error": test.get("error")}
+                    for test in tests
+                ],
+                "failedTests": [
+                    {"name": test.get("name"), "error": test.get("error")}
+                    for test in tests
+                    if not test.get("passed")
+                ],
+            }
+            system = (
+                "You are a QA lead. Write a complete Markdown report that explains what was "
+                "implemented in this change, which test cases were generated, which autotests "
+                "were written and how they performed. Include sections: What changed, Test "
+                "case coverage, Autotests, Results, Problems and risks, Recommendations. "
+                "Use ONLY facts from the provided JSON. The fields runSummary, tests, "
+                "failedTests and exitCode are authoritative. Never claim a test passed if it "
+                "is in failedTests. List every failed test and its error. Do not invent "
+                "results. If all tests passed, say so explicitly with the counts. "
+                f"Write in language '{language}'. Return only the Markdown, no code fences."
+            )
+            try:
+                markdown = await ask_text(
+                    settings,
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": json.dumps(digest, ensure_ascii=False)},
+                    ],
+                    on_event=_ai_bridge(context, "report"),
+                )
+                ai_used = True
+            except Exception as error:  # noqa: BLE001
+                context.log(f"AI report failed, falling back: {error}", "warn")
+                markdown = _deterministic_report(upstream, title)
+        else:
+            markdown = _deterministic_report(upstream, title)
+
+        if not markdown.lstrip().startswith("#"):
+            markdown = f"# {title}\n\n{markdown}"
+
+        result = {
+            "title": title,
+            "markdown": markdown,
+            "html": _to_html(markdown, title),
+            "analysis": upstream.get("analysis") or {},
+            "summary": upstream.get("summary") or {},
+            "generatedAt": _now(),
+            "aiUsed": ai_used,
+            "exitCode": upstream.get("exitCode"),
+            "testCases": upstream.get("testCases") or [],
+            "autotestFiles": upstream.get("autotestFiles") or [],
+            "feature": {
+                "title": upstream.get("title"),
+                "description": upstream.get("description"),
+                "baseRef": upstream.get("baseRef"),
+                "headRef": upstream.get("headRef"),
+                "files": [entry.get("path") for entry in upstream.get("files") or []],
+            },
+        }
+        context.log(f"Итоговый отчёт готов ({len(markdown)} символов)")
+        _emit_event(context, "report", "done", f"Report ready ({len(markdown)} chars)")
+        return {"main": [Item(json=result)]}
+
+    register_node(
+        NodeDefinition(
+            type="qa.fullReport",
+            display_name="Full QA report",
+            description=(
+                "Build the final report: what was implemented, test cases, autotests, run "
+                "results, problems and recommendations."
+            ),
+            group="qa",
+            properties=[
+                *_provider_properties(),
+                NodeProperty(
+                    name="title",
+                    display_name="Title",
+                    type="string",
+                    default="",
+                    description="Заголовок отчёта. Пример: Release 0.1 QA report",
+                ),
+                NodeProperty(
+                    name="language",
+                    display_name="Language",
+                    type="options",
+                    default="ru",
+                    options=[
+                        {"label": "Russian", "value": "ru"},
+                        {"label": "English", "value": "en"},
+                    ],
+                    description="Язык отчёта. Пример: ru",
+                ),
+                _timeout_property(),
+            ],
+            execute=execute,
+        )
+    )
+
+
+def register_nodes() -> None:
+    _register_pr_context()
+    _register_generate_test_cases()
+    _register_generate_autotests()
+    _register_run_tests()
+    _register_full_report()

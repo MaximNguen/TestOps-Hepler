@@ -1,0 +1,117 @@
+{
+  "id": "sample-project-pr-pipeline",
+  "name": "Sample PR: test cases -> autotests -> run -> report",
+  "description": "Full process on examples/sample_project: reads a PR description + diff, generates test cases and autotests with AI, runs them and builds a report.",
+  "active": true,
+  "nodes": [
+    {
+      "id": "pr",
+      "type": "pr.context",
+      "name": "Read PR / diff",
+      "position": { "x": 60, "y": 220 },
+      "parameters": {
+        "source": "local",
+        "repo": "",
+        "prNumber": 0,
+        "credentialId": "",
+        "token": "",
+        "localPath": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project",
+        "baseRef": "master",
+        "headRef": "",
+        "descriptionFile": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project\\pr\\PR_DESCRIPTION.md",
+        "diffFile": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project\\pr\\changes.diff",
+        "maxDiffChars": 0
+      }
+    },
+    {
+      "id": "cases",
+      "type": "qa.generateTestCases",
+      "name": "AI: generate test cases",
+      "position": { "x": 320, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "",
+        "opencodeBin": "",
+        "language": "ru",
+        "maxTestCases": 12,
+        "maxDiffChars": 0,
+        "extraInstructions": "Focus on app/discount.py: apply_discount, final_price, bulk_discount. Cover boundaries, rounding and validation errors.",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "autos",
+      "type": "qa.generateAutotests",
+      "name": "AI: write autotests",
+      "position": { "x": 580, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "",
+        "opencodeBin": "",
+        "framework": "pytest",
+        "language": "python",
+        "testsDir": "tests/generated",
+        "projectRoot": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project",
+        "cleanFirst": true,
+        "extraInstructions": "Generate ONE file named test_discount.py using 'import pytest' and 'from app.discount import apply_discount, final_price, bulk_discount'. No network, AI, subprocess or inspect/introspection. Tests must be deterministic and MUST PASS on the current code. Exact behavior: apply_discount(price, percent) raises ValueError for price<0 and for percent<0 or percent>100; returns round(price*(1-percent/100), 2); examples: (100,10)->90.0, (100,0)->100.0, (100,100)->0.0, (19.99,15)->16.99. final_price(price, percent, tax_percent=0) raises ValueError for tax_percent<0; applies discount then tax and rounds to 2; examples: (100,10,0)->90.0, (100,10,20)->108.0. bulk_discount(total, items) raises ValueError for total<0 or items<0; items>=10 -> round(total*0.9, 2) else round(total, 2); examples: (100,9)->100.0, (100,10)->90.0, (50,10)->45.0. Write 15-20 focused tests.",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "run",
+      "type": "qa.runTests",
+      "name": "Run autotests",
+      "position": { "x": 840, "y": 220 },
+      "parameters": {
+        "framework": "pytest",
+        "command": "",
+        "testsDir": "tests/generated",
+        "projectRoot": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project",
+        "extraArgs": "",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "report",
+      "type": "qa.fullReport",
+      "name": "Full QA report",
+      "position": { "x": 1100, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "plan",
+        "opencodeBin": "",
+        "title": "",
+        "language": "ru",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "publish",
+      "type": "qa.publish",
+      "name": "Publish report",
+      "position": { "x": 1360, "y": 220 },
+      "parameters": {
+        "channel": "file",
+        "credentialId": "",
+        "title": "",
+        "path": "data/reports/sample-pr-report.md"
+      }
+    }
+  ],
+  "connections": [
+    { "from": "pr", "to": "cases", "output": "main" },
+    { "from": "cases", "to": "autos", "output": "main" },
+    { "from": "autos", "to": "run", "output": "main" },
+    { "from": "run", "to": "report", "output": "main" },
+    { "from": "report", "to": "publish", "output": "main" }
+  ]
+}

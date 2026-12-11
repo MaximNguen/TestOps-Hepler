@@ -1,4 +1,5 @@
 import type { Run } from "../types";
+import { useI18n } from "../i18n";
 
 interface RunPanelProps {
   run: Run | null;
@@ -23,13 +24,14 @@ export function RunPanel({
   onRun,
   onCancel,
 }: RunPanelProps) {
+  const { t } = useI18n();
   const running = run?.status === "running";
 
   return (
     <section className="run-panel">
       <div className="run-controls">
         <details className="sample-box">
-          <summary>Test payload (optional)</summary>
+          <summary>{t("run.payload")}</summary>
           <textarea
             className="field-input mono"
             rows={5}
@@ -39,22 +41,24 @@ export function RunPanel({
           />
         </details>
         <button className="primary" onClick={onRun} disabled={starting || running}>
-          {starting ? "Starting…" : "Run workflow"}
+          {starting ? t("app.starting") : t("run.runWorkflow")}
         </button>
         {running && (
           <button className="danger" onClick={onCancel}>
-            Cancel
+            {t("app.cancel")}
           </button>
         )}
         {run && (
           <div className="run-meta">
-            <span className={`status-pill ${run.status}`}>{run.status}</span>
+            <span className={`status-pill ${run.status}`}>
+              {t(`app.status.${run.status}`)}
+            </span>
             <span>{run.trigger}</span>
             <code>{run.id.slice(0, 8)}</code>
           </div>
         )}
         <button className="run-toggle" onClick={onToggleCollapsed}>
-          {collapsed ? "Show results" : "Hide results"}
+          {collapsed ? t("run.showResults") : t("run.hideResults")}
         </button>
       </div>
 
@@ -64,17 +68,20 @@ export function RunPanel({
             run.nodeRuns.length === 0 ? (
               <p className="muted">
                 {run.status === "running"
-                  ? "Waiting for reports… Listener is active."
-                  : "Waiting for nodes…"}
+                  ? t("run.waitingListener")
+                  : t("run.waitingNodes")}
               </p>
             ) : (
               run.nodeRuns.map((nodeRun) => (
                 <details key={nodeRun.nodeId} className={`run-node status-${nodeRun.status}`}>
                   <summary>
                     <span className="run-node-name">{nodeRun.name}</span>
-                    <span className={`chip ${nodeRun.status}`}>{nodeRun.status}</span>
+                    <span className={`chip ${nodeRun.status}`}>
+                      {t(`app.status.${nodeRun.status}`)}
+                    </span>
                     <span className="muted">
-                      in {nodeRun.itemsIn} / out {nodeRun.itemsOut}
+                      {t("insp.in")} {nodeRun.itemsIn} / {t("insp.out")}{" "}
+                      {nodeRun.itemsOut}
                     </span>
                   </summary>
                   {nodeRun.error && <pre className="error-text">{nodeRun.error}</pre>}
@@ -86,12 +93,14 @@ export function RunPanel({
               ))
             )
           ) : (
-            <p className="muted">Run the workflow to see node results here.</p>
+            <p className="muted">{t("run.runToSee")}</p>
           )}
           {run?.error && <pre className="error-text">{run.error}</pre>}
         </div>
 
-        <pre className="run-logs">{logs.slice(-200).join("\n") || "Live logs will appear here."}</pre>
+        <pre className="run-logs">
+          {logs.slice(-200).join("\n") || t("run.liveLogs")}
+        </pre>
       </div>
     </section>
   );

@@ -26,9 +26,9 @@ def _provider_properties() -> list[NodeProperty]:
                 {"label": "OpenAI-compatible API (GPT, local)", "value": "openai"},
             ],
             description=(
-                "opencode uses the local 'opencode run' CLI and your existing login/models. "
-                "DeepSeek uses api.deepseek.com. Anthropic uses api.anthropic.com/v1/messages. "
-                "OpenAI provider works with GPT and any OpenAI-compatible endpoint."
+                "opencode — локальный CLI и ваши логины; DeepSeek — api.deepseek.com; "
+                "Anthropic — api.anthropic.com; OpenAI — GPT или локальный endpoint. "
+                "Пример: opencode"
             ),
         ),
         NodeProperty(
@@ -37,34 +37,44 @@ def _provider_properties() -> list[NodeProperty]:
             type="credential",
             credential_type="ai",
             default="",
+            description="Credential с ключом API. Пример: DeepSeek (apiKey sk-...) или OpenAI.",
         ),
         NodeProperty(
             name="baseUrl",
             display_name="OpenAI base URL",
             type="string",
             default="",
-            description="Only for the OpenAI-compatible provider.",
+            description=(
+                "Только для OpenAI-совместимого провайдера. "
+                "Пример: https://api.openai.com/v1 или http://localhost:11434/v1"
+            ),
         ),
         NodeProperty(
             name="model",
             display_name="Model",
             type="string",
             default="",
-            description="For opencode: provider/model, e.g. opencode/deepseek-v4.1-flash-free.",
+            description=(
+                "Для opencode формат provider/model. "
+                "Пример: opencode-go/deepseek-v4.1-flash или opencode/deepseek-v4.1-flash-free"
+            ),
         ),
         NodeProperty(
             name="agent",
             display_name="opencode agent",
             type="string",
             default="",
-            description="Optional opencode agent name (e.g. build).",
+            description="Пример: plan (read-only) или build (может менять файлы).",
         ),
         NodeProperty(
             name="opencodeBin",
             display_name="opencode binary",
             type="string",
             default="",
-            description="Defaults to OPENCODE_BIN or 'opencode'.",
+            description=(
+                "По умолчанию OPENCODE_BIN или 'opencode'. "
+                "Пример: C:\\Users\\<user>\\AppData\\Roaming\\npm\\opencode.cmd"
+            ),
         ),
     ]
 
@@ -81,11 +91,25 @@ def _register_agent() -> None:
         system_prompt = str(context.params.get("systemPrompt") or "You are a helpful QA assistant.")
         user_prompt = str(context.params.get("prompt") or "")
         if context.input:
-            payload = json.dumps([item.json for item in context.input[:20]], ensure_ascii=False)
+            payload = json.dumps([item.json for item in context.input], ensure_ascii=False)
             user_prompt = f"{user_prompt}\n\nInput data:\n{payload}"
         json_mode = str(context.params.get("responseFormat") or "text") == "json"
         if json_mode:
             system_prompt = f"{system_prompt}\nReturn only valid JSON."
+
+        def on_event(event: dict[str, Any]) -> None:
+            if context.emit:
+                context.emit(
+                    {
+                        "type": "ai",
+                        "stage": event.get("stage") or "generate",
+                        "kind": event.get("kind") or "status",
+                        "text": event.get("text") or "",
+                        "ts": event.get("ts"),
+                        "elapsedMs": event.get("elapsedMs"),
+                    }
+                )
+
         content = await ask_text(
             settings,
             [
@@ -94,6 +118,7 @@ def _register_agent() -> None:
             ],
             temperature=float(context.params.get("temperature") or 0.2),
             json_mode=json_mode,
+            on_event=on_event,
         )
         context.log(f"AI response received via {settings.provider} ({len(content)} chars)")
         if json_mode:
@@ -123,6 +148,7 @@ def _register_agent() -> None:
                     type="text",
                     default="You are a senior QA engineer.",
                     rows=3,
+                    description="Роль модели. Пример: You are a senior QA engineer.",
                 ),
                 NodeProperty(
                     name="prompt",
@@ -130,6 +156,10 @@ def _register_agent() -> None:
                     type="text",
                     default="Analyze the input and answer briefly.",
                     rows=5,
+                    description=(
+                        "Задача для модели; входные данные добавятся автоматически. "
+                        "Пример: Summarize the failures and suggest fixes."
+                    ),
                 ),
                 NodeProperty(
                     name="responseFormat",
@@ -140,14 +170,24 @@ def _register_agent() -> None:
                         {"label": "Text", "value": "text"},
                         {"label": "JSON", "value": "json"},
                     ],
+                    description="json — вернуть объект в поле json. Пример: json",
                 ),
-                NodeProperty(name="temperature", display_name="Temperature", type="number", default=0.2),
+                NodeProperty(
+                    name="temperature",
+                    display_name="Temperature",
+                    type="number",
+                    default=0.2,
+                    description="0 — детерминированно, 1 — креативно. Пример: 0.2",
+                ),
                 NodeProperty(
                     name="cwd",
                     display_name="Working directory",
                     type="string",
                     default="",
-                    description="opencode working directory. Set the project path for code review.",
+                    description=(
+                        "Рабочая папка opencode (для чтения проекта). "
+                        "Пример: C:\\projects\\my-api"
+                    ),
                 ),
                 NodeProperty(
                     name="allowTools",
@@ -155,18 +195,18 @@ def _register_agent() -> None:
                     type="boolean",
                     default=False,
                     description=(
-                        "Let opencode inspect files via tools (adds --auto). "
-                        "Use a read-only agent such as plan."
+                        "Разрешить инструменты чтения (--auto). Используйте с agent=plan. "
+                        "Пример: true"
                     ),
                 ),
                 NodeProperty(
                     name="timeoutSeconds",
                     display_name="Timeout (sec)",
                     type="number",
-                    default=180,
+                    default=0,
                     description=(
-                        "Max time for one opencode attempt. "
-                        "Increase for a full codebase review."
+                        "Max time for one AI attempt. 0 = no limit (the AI may run for "
+                        "as long as it needs)."
                     ),
                 ),
             ],
@@ -222,8 +262,22 @@ def _register_summarize_results() -> None:
                         }
                         for test in tests
                         if not test.get("passed")
-                    ][:25],
+                    ],
                 }
+
+                def on_event(event: dict[str, Any]) -> None:
+                    if context.emit:
+                        context.emit(
+                            {
+                                "type": "ai",
+                                "stage": event.get("stage") or "summary",
+                                "kind": event.get("kind") or "status",
+                                "text": event.get("text") or "",
+                                "ts": event.get("ts"),
+                                "elapsedMs": event.get("elapsedMs"),
+                            }
+                        )
+
                 try:
                     ai_result = await ask_json(
                         settings,
@@ -243,6 +297,7 @@ def _register_summarize_results() -> None:
                             },
                             {"role": "user", "content": json.dumps(digest, ensure_ascii=False)},
                         ],
+                        on_event=on_event,
                     )
                     if isinstance(ai_result, dict):
                         if isinstance(ai_result.get("shortSummary"), str):
@@ -312,7 +367,10 @@ def _register_summarize_results() -> None:
                     display_name="Use AI",
                     type="boolean",
                     default=True,
-                    description="Falls back to heuristics when no provider is configured.",
+                    description=(
+                        "Использовать LLM; без провайдера останется эвристика. "
+                        "Пример: true"
+                    ),
                 ),
                 NodeProperty(
                     name="language",
@@ -323,6 +381,7 @@ def _register_summarize_results() -> None:
                         {"label": "Russian", "value": "ru"},
                         {"label": "English", "value": "en"},
                     ],
+                    description="Язык резюме. Пример: ru",
                 ),
                 *_provider_properties(),
             ],

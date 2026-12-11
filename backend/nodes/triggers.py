@@ -395,6 +395,7 @@ def _register_webhook() -> None:
                         {"label": "PUT", "value": "PUT"},
                         {"label": "ANY", "value": "ANY"},
                     ],
+                    description="HTTP-метод вебхука. Пример: POST",
                 ),
                 NodeProperty(
                     name="sample",
@@ -402,6 +403,7 @@ def _register_webhook() -> None:
                     type="json",
                     default="",
                     rows=6,
+                    description='JSON для ручного запуска. Пример: {"event": "push"}',
                 ),
             ],
             execute=execute,
@@ -478,6 +480,7 @@ def _register_test_results() -> None:
                     type="string",
                     default="qa/test-results",
                     required=True,
+                    description="URL: POST /webhook/<path>. Пример: qa/test-results",
                 ),
                 NodeProperty(
                     name="method",
@@ -489,6 +492,7 @@ def _register_test_results() -> None:
                         {"label": "PUT", "value": "PUT"},
                         {"label": "ANY", "value": "ANY"},
                     ],
+                    description="HTTP-метод. Пример: POST",
                 ),
                 NodeProperty(
                     name="source",
@@ -502,6 +506,7 @@ def _register_test_results() -> None:
                         {"label": "JUnit XML", "value": "junit"},
                         {"label": "Generic JSON", "value": "generic"},
                     ],
+                    description="Формат результатов. Пример: auto",
                 ),
                 NodeProperty(
                     name="sample",
@@ -509,6 +514,7 @@ def _register_test_results() -> None:
                     type="json",
                     default='{"results":[{"name":"GET /users","method":"GET","url":"/users","status":500,"passed":false,"error":"Internal Server Error"}]}',
                     rows=6,
+                    description="JSON для ручного запуска. Пример уже задан — замените своим.",
                 ),
             ],
             execute=execute,
@@ -584,6 +590,7 @@ def _register_test_results_file() -> None:
                         {"label": "JUnit XML", "value": "junit"},
                         {"label": "Newman/Postman JSON", "value": "newman"},
                     ],
+                    description="Формат файлов отчётов. Пример: auto",
                 ),
                 NodeProperty(
                     name="intervalSeconds",

@@ -79,12 +79,20 @@ def _register_set() -> None:
                     default='{"status": "ok"}',
                     required=True,
                     rows=6,
+                    description=(
+                        "JSON-объект с полями; поддерживает выражения. "
+                        'Пример: {"env": "stage", "passed": "{{ $json.passed }}"}'
+                    ),
                 ),
                 NodeProperty(
                     name="keepOnlySet",
                     display_name="Keep only set fields",
                     type="boolean",
                     default=False,
+                    description=(
+                        "false — добавить поля к текущим; true — оставить только указанные. "
+                        "Пример: false"
+                    ),
                 ),
             ],
             execute=execute,
@@ -168,6 +176,10 @@ def _register_if() -> None:
                     type="string",
                     default="{{ $json.status }}",
                     required=True,
+                    description=(
+                        "Левое значение или выражение. "
+                        "Пример: {{ $json.summary.failed }} или {{ $json.status }}"
+                    ),
                 ),
                 NodeProperty(
                     name="operator",
@@ -188,13 +200,21 @@ def _register_if() -> None:
                         {"label": "exists", "value": "exists"},
                         {"label": "empty", "value": "empty"},
                     ],
+                    description="Условие сравнения. Пример: gt (больше) или contains.",
                 ),
-                NodeProperty(name="right", display_name="Right value", type="string", default=""),
+                NodeProperty(
+                    name="right",
+                    display_name="Right value",
+                    type="string",
+                    default="",
+                    description='Правое значение. Пример: 0, "500" или "^5\\d\\d$"',
+                ),
                 NodeProperty(
                     name="caseSensitive",
                     display_name="Case sensitive",
                     type="boolean",
                     default=False,
+                    description="Учитывать регистр при сравнении строк. Пример: false",
                 ),
             ],
             execute=execute,
@@ -268,6 +288,10 @@ def _register_code() -> None:
                         {"label": "Run once for all items", "value": "all"},
                         {"label": "Run once for each item", "value": "each"},
                     ],
+                    description=(
+                        "all — один раз для всех items; each — для каждого item отдельно. "
+                        "Пример: all"
+                    ),
                 ),
                 NodeProperty(
                     name="code",
@@ -375,6 +399,7 @@ def _register_http() -> None:
                         {"label": "PATCH", "value": "PATCH"},
                         {"label": "DELETE", "value": "DELETE"},
                     ],
+                    description="HTTP-метод. Пример: GET или POST",
                 ),
                 NodeProperty(
                     name="url",
@@ -382,10 +407,30 @@ def _register_http() -> None:
                     type="string",
                     default="https://httpbin.org/get",
                     required=True,
-                    description="Absolute URL or path when a credential with baseUrl is selected.",
+                    description=(
+                        "Абсолютный URL или путь при credential с baseUrl. "
+                        "Пример: https://api.example.com/users или /users"
+                    ),
                 ),
-                NodeProperty(name="headers", display_name="Headers (JSON)", type="json", default="{}", rows=4),
-                NodeProperty(name="query", display_name="Query (JSON)", type="json", default="{}", rows=4),
+                NodeProperty(
+                    name="headers",
+                    display_name="Headers (JSON)",
+                    type="json",
+                    default="{}",
+                    rows=4,
+                    description=(
+                        'Заголовки JSON. Пример: {"Authorization": "Bearer <token>", '
+                        '"Accept": "application/json"}'
+                    ),
+                ),
+                NodeProperty(
+                    name="query",
+                    display_name="Query (JSON)",
+                    type="json",
+                    default="{}",
+                    rows=4,
+                    description='Query-параметры. Пример: {"page": 1, "limit": 50}',
+                ),
                 NodeProperty(
                     name="bodyType",
                     display_name="Body type",
@@ -396,21 +441,46 @@ def _register_http() -> None:
                         {"label": "Raw", "value": "raw"},
                         {"label": "Form", "value": "form"},
                     ],
+                    description="Тип тела: json, raw или form. Пример: json",
                 ),
-                NodeProperty(name="body", display_name="Body (JSON / raw)", type="json", default="", rows=6),
+                NodeProperty(
+                    name="body",
+                    display_name="Body (JSON / raw)",
+                    type="json",
+                    default="",
+                    rows=6,
+                    description=(
+                        'Тело запроса. Пример JSON: {"name": "Ivan", '
+                        '"email": "ivan@example.com"}'
+                    ),
+                ),
                 NodeProperty(
                     name="credentialId",
                     display_name="Credential",
                     type="credential",
                     credential_type="http",
                     default="",
+                    description=(
+                        "Credential с baseUrl/token. Пример: GitHub API "
+                        "(baseUrl https://api.github.com, token gh...)"
+                    ),
                 ),
-                NodeProperty(name="timeout", display_name="Timeout (sec)", type="number", default=30),
+                NodeProperty(
+                    name="timeout",
+                    display_name="Timeout (sec)",
+                    type="number",
+                    default=30,
+                    description="Таймаут запроса в секундах. Пример: 30",
+                ),
                 NodeProperty(
                     name="failOnError",
                     display_name="Fail on HTTP >= 400",
                     type="boolean",
                     default=True,
+                    description=(
+                        "true — нода падает при HTTP ≥ 400; false — вернуть ответ как есть. "
+                        "Пример: true"
+                    ),
                 ),
             ],
             execute=execute,
@@ -470,6 +540,10 @@ def _register_merge() -> None:
                         {"label": "Merge objects", "value": "merge"},
                         {"label": "Append as items array", "value": "append"},
                     ],
+                    description=(
+                        "report — основной отчёт + секции; merge — слить объекты; "
+                        "append — массив items. Пример: report"
+                    ),
                 )
             ],
             execute=execute,

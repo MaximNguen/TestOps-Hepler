@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, PointerEvent as ReactPointerEvent } from "react";
 import { api, errorMessage } from "./api";
 import type {
+  AiEventLog,
   CredentialSummary,
   JsonObject,
   NodeCatalogEntry,
@@ -17,6 +18,8 @@ import { NodePalette } from "./components/NodePalette";
 import { RunPanel } from "./components/RunPanel";
 import { WorkflowLibrary } from "./components/WorkflowLibrary";
 import { WorkflowList } from "./components/WorkflowList";
+import { LanguageToggle, useI18n } from "./i18n";
+import { exportWorkflowFile, unwrapImportedWorkflow } from "./exportWorkflow";
 
 type IncomingEvent = RunEvent | { type: "snapshot"; run: Run };
 
@@ -37,6 +40,7 @@ function comparable(workflow: Workflow): string {
 }
 
 export function App() {
+  const { t } = useI18n();
   const [catalog, setCatalog] = useState<NodeCatalogEntry[]>([]);
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
@@ -44,6 +48,7 @@ export function App() {
   const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
   const [run, setRun] = useState<Run | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
+  const [aiEvents, setAiEvents] = useState<Record<string, AiEventLog[]>>({});
   const [starting, setStarting] = useState(false);
   const [activeChildRunId, setActiveChildRunId] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
@@ -112,6 +117,17 @@ export function App() {
     () => run?.nodeRuns.find((entry) => entry.nodeId === selectedNodeId),
     [run, selectedNodeId],
   );
+  const selectedAiEvents = useMemo(
+    () => (selectedNodeId ? aiEvents[selectedNodeId] ?? [] : []),
+    [aiEvents, selectedNodeId],
+  );
+  const aiActiveNodeIds = useMemo(() => {
+    if (run?.status !== "running") return [] as string[];
+    return Object.keys(aiEvents).filter((id) => {
+      const nodeRun = run.nodeRuns.find((entry) => entry.nodeId === id);
+      return nodeRun?.status === "running";
+    });
+  }, [aiEvents, run]);
   const dirty = useMemo(() => {
     if (!workflow) return false;
     const saved = workflows.find((entry) => entry.id === workflow.id);
@@ -125,6 +141,7 @@ export function App() {
     setSelectedNodeId(null);
     setRun(null);
     setLogs([]);
+    setAiEvents({});
     setSample("");
   }, []);
 
@@ -208,6 +225,25 @@ export function App() {
           `[${event.nodeId?.slice(0, 6) ?? "engine"}] ${event.message}`,
         ]);
         break;
+      case "ai": {
+        if (!event.nodeId) break;
+        const entry: AiEventLog = {
+          stage: event.stage ?? "ai",
+          kind: event.kind ?? "status",
+          text: event.text ?? "",
+          ts: event.ts ?? new Date().toISOString(),
+          elapsedMs: event.elapsedMs,
+        };
+        setAiEvents((previous) => {
+          const existing = previous[event.nodeId] ?? [];
+          const next = [...existing, entry];
+          return {
+            ...previous,
+            [event.nodeId]: next.length > 2000 ? next.slice(next.length - 2000) : next,
+          };
+        });
+        break;
+      }
       default:
         break;
     }
@@ -219,6 +255,7 @@ export function App() {
       eventSource.current = null;
       setRun(null);
       setLogs([]);
+      setAiEvents({});
       setActiveChildRunId(null);
 
       const source = new EventSource(`/api/runs/${runId}/events`);
@@ -230,7 +267,7 @@ export function App() {
           /* ignore malformed event */
         }
       };
-      for (const name of ["snapshot", "run.start", "run.end", "node.start", "node.end", "log"]) {
+      for (const name of ["snapshot", "run.start", "run.end", "node.start", "node.end", "log", "ai"]) {
         source.addEventListener(name, listener as unknown as EventListener);
       }
       source.onerror = () => {
@@ -248,6 +285,7 @@ export function App() {
     setError(null);
     setLogs([]);
     setRun(null);
+    setAiEvents({});
     setActiveChildRunId(null);
     eventSource.current?.close();
     eventSource.current = null;
@@ -376,7 +414,7 @@ export function App() {
 
   const handleSelectWorkflow = useCallback(
     (id: string) => {
-      if (dirty && !window.confirm("Discard unsaved changes?")) return;
+      if (dirty && !window.confirm(t("app.discard"))) return;
       const next = workflows.find((entry) => entry.id === id);
       if (next) selectWorkflow(next);
     },
@@ -384,9 +422,9 @@ export function App() {
   );
 
   const handleNewWorkflow = useCallback(async () => {
-    if (dirty && !window.confirm("Discard unsaved changes?")) return;
+    if (dirty && !window.confirm(t("app.discard"))) return;
     try {
-      const created = await api.createWorkflow("New workflow");
+      const created = await api.createWorkflow(t("app.newWorkflowName"));
       setWorkflows((previous) => [created, ...previous]);
       selectWorkflow(created);
     } catch (createError) {
@@ -396,7 +434,7 @@ export function App() {
 
   const handleDeleteWorkflow = useCallback(
     async (id: string) => {
-      if (!window.confirm("Delete this workflow?")) return;
+      if (!window.confirm(t("app.deleteWorkflow"))) return;
       try {
         await api.deleteWorkflow(id);
         const remaining = workflows.filter((entry) => entry.id !== id);
@@ -421,31 +459,39 @@ export function App() {
       event.target.value = "";
       if (!file) return;
       try {
-        const parsed = JSON.parse(await file.text());
+        const raw = JSON.parse(await file.text());
+        const parsed = unwrapImportedWorkflow(raw);
         const imported = await api.importWorkflow(parsed);
         setWorkflows((previous) => [imported, ...previous]);
         selectWorkflow(imported);
         setShowLibrary(false);
+        setNotice(t("app.imported", { name: imported.name }));
       } catch (importError) {
         setError(errorMessage(importError));
       }
     },
-    [selectWorkflow],
+    [selectWorkflow, t],
   );
 
   const handleSave = useCallback(async (): Promise<Workflow | null> => {
     const saved = await saveWorkflow();
     if (saved) {
-      setNotice(`Changes applied: ${saved.name}`);
+      setNotice(t("app.changesApplied", { name: saved.name }));
     }
     return saved;
-  }, [saveWorkflow]);
+  }, [saveWorkflow, t]);
+
+  const handleExport = useCallback(() => {
+    if (!workflow) return;
+    exportWorkflowFile(workflow);
+    setNotice(t("app.exported", { name: workflow.name }));
+  }, [workflow, t]);
 
   const handleSaveWorkflowCopy = useCallback(async (): Promise<Workflow | null> => {
     if (!workflow) return null;
     const name = window.prompt(
-      "Save workflow as (copy with all settings)",
-      `${workflow.name} (saved)`,
+      t("app.saveAsPrompt"),
+      `${workflow.name} ${t("app.copySuffix")}`,
     );
     if (!name || !name.trim()) return null;
     try {
@@ -457,13 +503,13 @@ export function App() {
         connections: workflow.connections,
       });
       setWorkflows((previous) => [saved, ...previous]);
-      setNotice(`Workflow saved to My workflows: ${saved.name}`);
+      setNotice(t("app.copySaved", { name: saved.name }));
       return saved;
     } catch (saveError) {
       setError(errorMessage(saveError));
       return null;
     }
-  }, [workflow]);
+  }, [workflow, t]);
 
   const handleImportExample = useCallback(
     async (payload: unknown) => {
@@ -517,7 +563,7 @@ export function App() {
 
   const handleDeleteCredential = useCallback(
     async (id: string) => {
-      if (!window.confirm("Delete this credential?")) return;
+      if (!window.confirm(t("cred.delete"))) return;
       try {
         await api.deleteCredential(id);
         await refreshCredentials();
@@ -587,9 +633,9 @@ export function App() {
             }
           />
         ) : (
-          <span className="muted">no workflow</span>
+          <span className="muted">{t("app.noWorkflow")}</span>
         )}
-        {dirty && <span className="dirty-dot" title="Unsaved changes" />}
+        {dirty && <span className="dirty-dot" title={t("app.unsaved")} />}
         {workflow && (
           <label className="switch-row small">
             <input
@@ -601,17 +647,18 @@ export function App() {
                 )
               }
             />
-            <span>active</span>
+            <span>{t("app.active")}</span>
           </label>
         )}
         <div className="topbar-actions">
+          <LanguageToggle />
           <button
             onClick={() => {
               setShowHelp(true);
               setShowLibrary(false);
             }}
           >
-            Guide
+            {t("app.guide")}
           </button>
           <button
             onClick={() => {
@@ -619,36 +666,45 @@ export function App() {
               setShowHelp(false);
             }}
           >
-            Library
+            {t("app.library")}
           </button>
-          <button onClick={() => fileInput.current?.click()}>Import</button>
+          <button onClick={() => fileInput.current?.click()}>{t("app.import")}</button>
           <button
             onClick={() => void handleSaveWorkflowCopy()}
             disabled={!workflow}
-            title="Save a copy with all settings to My workflows"
+            title={t("app.saveCopyTitle")}
           >
-            Save workflow
+            {t("app.saveWorkflow")}
           </button>
           <button
             onClick={() => void handleSave()}
             disabled={!workflow}
-            title="Apply current changes to this workflow"
+            title={t("app.applyTitle")}
           >
-            Save
+            {t("app.save")}
+          </button>
+          <button
+            onClick={handleExport}
+            disabled={!workflow}
+            title={t("app.exportTitle")}
+          >
+            {t("app.export")}
           </button>
           <button
             className="primary"
             onClick={() => void handleRun()}
             disabled={!workflow || starting || run?.status === "running"}
           >
-            {starting ? "Starting…" : "Run"}
+            {starting ? t("app.starting") : t("app.run")}
           </button>
           {run?.status === "running" && (
             <button className="danger" onClick={() => void handleCancel()}>
-              Cancel
+              {t("app.cancel")}
             </button>
           )}
-          <span className={`status-pill ${status}`}>{status}</span>
+          <span className={`status-pill ${status}`}>
+            {t(`app.status.${status}`)}
+          </span>
         </div>
         <input
           ref={fileInput}
@@ -708,11 +764,11 @@ export function App() {
           />
           <NodePalette catalog={catalog} onAdd={addNode} />
           <section className="credentials">
-            <h3>Credentials</h3>
+            <h3>{t("cred.title")}</h3>
             <form onSubmit={(event) => void handleAddCredential(event)}>
               <input
                 className="field-input"
-                placeholder="Name"
+                placeholder={t("cred.name")}
                 value={credName}
                 onChange={(event) => setCredName(event.target.value)}
               />
@@ -737,7 +793,7 @@ export function App() {
                 value={credData}
                 onChange={(event) => setCredData(event.target.value)}
               />
-              <button type="submit">Add credential</button>
+              <button type="submit">{t("cred.add")}</button>
               {credError && <span className="field-hint error">{credError}</span>}
             </form>
             <ul className="credential-list">
@@ -764,6 +820,7 @@ export function App() {
               workflow={workflow}
               catalog={catalog}
               run={run}
+              aiActiveNodeIds={aiActiveNodeIds}
               selectedNodeId={selectedNodeId}
               onSelectNode={setSelectedNodeId}
               onNodeMove={moveNode}
@@ -772,7 +829,7 @@ export function App() {
               onRetryNode={(nodeId) => void handleRetryNode(nodeId)}
             />
           ) : (
-            <div className="empty-state">Create or import a workflow to start.</div>
+            <div className="empty-state">{t("app.empty")}</div>
           )}
         </section>
 
@@ -782,6 +839,7 @@ export function App() {
             definition={selectedDefinition}
             credentials={credentials}
             nodeRun={selectedNodeRun}
+            aiEvents={selectedAiEvents}
             onChange={updateNode}
             onDelete={(id) => deleteNodes([id])}
           />

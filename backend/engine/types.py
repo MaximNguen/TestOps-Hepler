@@ -264,6 +264,7 @@ class NodeContext:
     run_id: str
     log: Callable[[str, str], None]
     get_node_items: Callable[[str], list[Item]]
+    emit: Callable[[dict[str, Any]], None] | None = None
     cancel_event: Any = None
     raw_params: JsonObject = field(default_factory=dict)
     scope: dict[str, Any] = field(default_factory=dict)

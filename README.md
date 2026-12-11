@@ -242,6 +242,11 @@ OpenAPI cases -> Test plan -> Run Postman collection -> Summarize -> Report -> P
 | `qa.publish` | Публикация: файл, Slack, Telegram, Confluence, Jira |
 | `ai.summarizeResults` | Краткое резюме результатов и вероятные причины |
 | `ai.agent` | Произвольный запрос к выбранной модели |
+| `pr.context` | Чтение PR (GitHub API) или локального git-диффа как контекста фичи |
+| `qa.generateTestCases` | AI генерирует тест-кейсы по описанию PR и диффу |
+| `qa.generateAutotests` | AI пишет автотесты в указанную папку фреймворка |
+| `qa.runTests` | Прогон автотестов (pytest auto-detect или своя команда), live-вывод, JUnit |
+| `qa.fullReport` | Итоговый отчёт: что сделано, кейсы, автотесты, результаты, риски |
 
 ---
 
@@ -746,6 +751,39 @@ testResults -> Autotest review ┘
 - `examples/full-qa-pipeline.workflow.json` - полный пайплайн с Newman.
 - `examples/postman/smoke.collection.json` - минимальная коллекция для проверки.
 - `examples/n8n-import.workflow.json` - workflow для импорта в n8n.
+
+### PR -> тест-кейсы -> автотесты -> прогон -> отчёт
+
+`examples/pr-testgen.workflow.json` реализует полный цикл:
+
+1. `pr.context` читает PR через GitHub API или локальный git-дифф (`source=local`).
+   В локальном режиме в дифф попадают и неотслеживаемые файлы, поэтому новая фича видна целиком.
+2. `qa.generateTestCases` — AI пишет тест-кейсы по описанию PR и диффу.
+3. `qa.generateAutotests` — AI пишет автотесты в указанную папку (`testsDir`, например `tests/generated`).
+4. `qa.runTests` — прогоняет автотесты (`pytest` по умолчанию или своя команда), стримит вывод и парсит JUnit.
+5. `qa.fullReport` — собирает полный отчёт: что изменено, какие кейсы и автотесты, результаты, риски.
+6. `qa.publish` — сохраняет отчёт в файл или отправляет в Slack/Jira/Confluence.
+
+Локальный запуск на текущей ветке:
+
+1. Import -> `examples/pr-testgen.workflow.json`.
+2. В `Read PR / diff` укажите `localPath` и `baseRef` (например `master`).
+3. В AI-нодах выберите Provider/Model. Для `qa.fullReport` рекомендуется `agent = plan` —
+   read-only агент с доступом к инструментам чтения.
+4. Run.
+
+GitHub PR: в `Read PR / diff` выберите `source = github`, укажите `repo`, `prNumber`
+и credential с `token` (или переменную `GITHUB_TOKEN`). Вместо ручного запуска можно
+повесить `trigger.webhook` на событие `pull_request` и передать номер PR.
+
+### Живой просмотр работы AI
+
+- Каждый AI-шаг публикует события `ai` с `stage`, `kind`, `text`, `ts`, `elapsedMs`.
+- В инспекторе узла появляется панель **AI activity (live)**: время каждого сообщения,
+  этап, текст и счётчик «сколько секунд назад» — видно, когда AI «завис».
+- На канвасе у активного узла показывается пульсирующий бейдж `AI`.
+- У AI-нод `timeoutSeconds = 0` означает «без лимита»; `maxDiffChars = 0` и
+  `maxTestCases = 0` — без ограничения размера запроса и числа кейсов.
 
 ---
 

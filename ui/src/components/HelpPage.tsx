@@ -198,6 +198,24 @@ right: 500`}</pre>
           <li>
             <code>qa.publish</code> — файл, Slack, Telegram, Confluence, Jira.
           </li>
+          <li>
+            <code>pr.context</code> — чтение PR (GitHub API) или локального
+            git-диффа как контекста фичи.
+          </li>
+          <li>
+            <code>qa.generateTestCases</code> — AI пишет тест-кейсы по PR и диффу.
+          </li>
+          <li>
+            <code>qa.generateAutotests</code> — AI пишет автотесты в указанную
+            папку фреймворка.
+          </li>
+          <li>
+            <code>qa.runTests</code> — прогон автотестов, live-вывод и JUnit.
+          </li>
+          <li>
+            <code>qa.fullReport</code> — итоговый отчёт: что сделано, кейсы,
+            автотесты, результаты, риски.
+          </li>
         </ul>
 
         <h3>AI-ноды</h3>
@@ -242,12 +260,114 @@ Model: opencode-go/deepseek-v4.1-flash
 Agent: plan
 Working directory: C:\\Users\\fodit\\Desktop\\QA Projects\\VolgaIT_QA_SemiFinal_2026
 Allow tools: true
-Timeout (sec): 600
+Timeout (sec): 0 (без лимита)
 Retry: 1 attempt`}</pre>
         <p>
           <code>Allow tools</code> даёт доступ к чтению файлов и включает
           <code>--auto</code>. Используйте read-only агент <code>plan</code>,
           чтобы модель не меняла файлы.
+        </p>
+      </section>
+
+      <section>
+        <h2>Процесс: PR → тест-кейсы → автотесты → прогон → отчёт</h2>
+        <p>
+          Готовый маршрут для этой задачи —{" "}
+          <code>examples/pr-testgen.workflow.json</code> (кнопка Import) или
+          карточка «PR → test cases → autotests» на вкладке «Примеры нод».
+        </p>
+        <pre>{`pr.context -> qa.generateTestCases -> qa.generateAutotests
+           -> qa.runTests -> qa.fullReport -> qa.publish`}</pre>
+
+        <h3>1. pr.context — откуда берём фичу</h3>
+        <ul>
+          <li>
+            <strong>source = local</strong>: укажите <code>localPath</code> и{" "}
+            <code>baseRef</code> (например <code>master</code>). Читается
+            git-дифф; в него попадают и неотслеживаемые (новые) файлы.
+          </li>
+          <li>
+            <strong>source = github</strong>: укажите <code>repo</code>{" "}
+            (owner/name), <code>prNumber</code> и credential с полем{" "}
+            <code>token</code> (или переменную окружения{" "}
+            <code>GITHUB_TOKEN</code>).
+          </li>
+          <li>
+            <code>maxDiffChars = 0</code> — дифф не обрезается.
+          </li>
+        </ul>
+        <p>
+          GitHub-вариант можно запускать не вручную, а через{" "}
+          <code>trigger.webhook</code> на событие <code>pull_request</code>:
+          webhook передаёт тело события, а <code>pr.context</code> берёт из него
+          номер PR.
+        </p>
+
+        <h3>2. qa.generateTestCases</h3>
+        <p>
+          AI читает описание PR и дифф и возвращает тест-кейсы (JSON). Настройки:{" "}
+          <code>Provider = opencode</code>, нужная <code>Model</code>,{" "}
+          <code>maxTestCases = 0</code> (все), <code>maxDiffChars = 0</code>,{" "}
+          <code>timeoutSeconds = 0</code> (без лимита времени).
+        </p>
+
+        <h3>3. qa.generateAutotests</h3>
+        <p>
+          AI пишет файлы автотестов в указанную папку. Пути безопасно ограничены
+          этой папкой; файлы создаются на диске.
+        </p>
+        <pre>{`framework: pytest        # pytest | jest | playwright | postman
+testsDir: tests/generated
+projectRoot: C:\\path\\to\\project
+cleanFirst: true          # очистить папку перед записью
+timeoutSeconds: 0         # 0 = без лимита`}</pre>
+
+        <h3>4. qa.runTests</h3>
+        <p>
+          Реально запускает автотесты и парсит JUnit. Вывод построчно
+          стримится в панель AI. По умолчанию используется{" "}
+          <code>python -m pytest &lt;testsDir&gt; -q --junitxml=...</code>.
+        </p>
+        <pre>{`framework: pytest
+testsDir: tests/generated
+command: (пусто = авто-команда pytest)
+extraArgs: -p no:cacheprovider
+timeoutSeconds: 0`}</pre>
+
+        <h3>5. qa.fullReport</h3>
+        <p>
+          Итоговый отчёт: что изменено, какие кейсы и автотесты, результаты,
+          проблемы и рекомендации. Для opencode задайте <code>Agent = plan</code>{" "}
+          — read-only агент с доступом к инструментам чтения, так отчёт строится
+          стабильно и не меняет файлы.
+        </p>
+
+        <h3>6. qa.publish</h3>
+        <p>
+          Сохраняет отчёт в файл или отправляет в Slack, Telegram, Confluence,
+          Jira.
+        </p>
+
+        <h3>Что видно во время работы</h3>
+        <ul>
+          <li>
+            В инспекторе выбранного узла — панель{" "}
+            <strong>AI activity (live)</strong>: время каждого сообщения, этап,
+            текст и счётчик «сколько секунд назад».
+          </li>
+          <li>
+            На канвасе у активного узла показывается пульсирующий бейдж{" "}
+            <code>AI</code>.
+          </li>
+          <li>
+            <code>timeoutSeconds = 0</code> — AI может работать сколько нужно;
+            размер запроса и число кейсов не ограничиваются.
+          </li>
+        </ul>
+        <p>
+          Сгенерированные автотесты лежат в <code>testsDir</code>; папка{" "}
+          <code>tests/generated</code> по умолчанию добавлена в{" "}
+          <code>.gitignore</code> как генерируемый артефакт.
         </p>
       </section>
 

@@ -1,4 +1,5 @@
 import type { Workflow } from "../types";
+import { useI18n } from "../i18n";
 
 interface WorkflowListProps {
   workflows: Workflow[];
@@ -15,12 +16,13 @@ export function WorkflowList({
   onNew,
   onDelete,
 }: WorkflowListProps) {
+  const { t } = useI18n();
   return (
     <section className="workflow-list">
       <div className="section-head">
-        <h3>Workflows</h3>
+        <h3>{t("wfList.title")}</h3>
         <button className="icon-button" onClick={onNew}>
-          + New
+          {t("wfList.new")}
         </button>
       </div>
       <ul>
@@ -35,14 +37,16 @@ export function WorkflowList({
             </button>
             <button
               className="icon-button subtle"
-              title="Delete workflow"
+              title={t("wfList.delete")}
               onClick={() => onDelete(workflow.id)}
             >
               ×
             </button>
           </li>
         ))}
-        {workflows.length === 0 && <li className="muted">No workflows yet.</li>}
+        {workflows.length === 0 && (
+          <li className="muted">{t("wfList.empty")}</li>
+        )}
       </ul>
     </section>
   );

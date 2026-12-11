@@ -1,0 +1,117 @@
+{
+  "id": "pr-testgen-pipeline",
+  "name": "PR -> test cases -> autotests -> run -> report",
+  "description": "Reads a PR or local diff, generates test cases and autotests with AI, runs them and builds a full report.",
+  "active": true,
+  "nodes": [
+    {
+      "id": "pr",
+      "type": "pr.context",
+      "name": "Read PR / diff",
+      "position": { "x": 60, "y": 220 },
+      "parameters": {
+        "source": "local",
+        "repo": "",
+        "prNumber": 0,
+        "credentialId": "",
+        "token": "",
+        "localPath": "",
+        "baseRef": "master",
+        "headRef": "",
+        "descriptionFile": "",
+        "diffFile": "",
+        "maxDiffChars": 0
+      }
+    },
+    {
+      "id": "cases",
+      "type": "qa.generateTestCases",
+      "name": "AI: generate test cases",
+      "position": { "x": 320, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "",
+        "opencodeBin": "",
+        "language": "ru",
+        "maxTestCases": 0,
+        "maxDiffChars": 0,
+        "extraInstructions": "",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "autos",
+      "type": "qa.generateAutotests",
+      "name": "AI: write autotests",
+      "position": { "x": 580, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "",
+        "opencodeBin": "",
+        "framework": "pytest",
+        "language": "python",
+        "testsDir": "tests/generated",
+        "projectRoot": "",
+        "cleanFirst": false,
+        "extraInstructions": "",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "run",
+      "type": "qa.runTests",
+      "name": "Run autotests",
+      "position": { "x": 840, "y": 220 },
+      "parameters": {
+        "framework": "pytest",
+        "command": "",
+        "testsDir": "tests/generated",
+        "projectRoot": "",
+        "extraArgs": "",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "report",
+      "type": "qa.fullReport",
+      "name": "Full QA report",
+      "position": { "x": 1100, "y": 220 },
+      "parameters": {
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "plan",
+        "opencodeBin": "",
+        "title": "",
+        "language": "ru",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "publish",
+      "type": "qa.publish",
+      "name": "Publish report",
+      "position": { "x": 1360, "y": 220 },
+      "parameters": {
+        "channel": "file",
+        "credentialId": "",
+        "title": "",
+        "path": ""
+      }
+    }
+  ],
+  "connections": [
+    { "from": "pr", "to": "cases", "output": "main" },
+    { "from": "cases", "to": "autos", "output": "main" },
+    { "from": "autos", "to": "run", "output": "main" },
+    { "from": "run", "to": "report", "output": "main" },
+    { "from": "report", "to": "publish", "output": "main" }
+  ]
+}
