@@ -68,6 +68,14 @@
         "contextFileChars": 6000,
         "contextTreeDepth": 3,
         "contextTreeEntries": 200,
+        "contextProfile": "custom",
+        "outputDirs": "tests/generated",
+        "dryRun": false,
+        "validateGenerated": true,
+        "failOnValidationError": false,
+        "requireParametrize": false,
+        "forbidClasses": false,
+        "forbidNetwork": false,
         "timeoutSeconds": 0
       }
     },

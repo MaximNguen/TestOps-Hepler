@@ -8,10 +8,16 @@ from engine.registry import has_definition
 from nodes.ai_backend import _merge_chunks
 from nodes.ai_client import _extract_json
 from nodes.pr import (
+    _extract_rules,
     _parse_junit,
+    _plan_changes,
+    _profile_config,
     _project_context,
     _project_tree,
+    _resolve_output_dirs,
+    _safe_output,
     _safe_target,
+    _validate_generated,
 )
 
 
@@ -78,15 +84,25 @@ def test_project_context_reads_conventions_and_tests(tmp_path: Path) -> None:
     (tmp_path / "tests" / "generated" / "test_generated.py").write_text(
         "def test_gen():\n    assert True\n", encoding="utf-8"
     )
+    (tmp_path / "pages").mkdir()
+    (tmp_path / "pages" / "login_page.py").write_text("class LoginPage: ...\n", encoding="utf-8")
     (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
     files = _project_context(
-        tmp_path, "AGENTS.md,.env", True, max_files=20, per_file_chars=6000, total_chars=20000
+        tmp_path,
+        "AGENTS.md,.env,pages/**/*.py",
+        ["tests/**/test_*.py"],
+        True,
+        max_files=20,
+        per_file_chars=6000,
+        total_chars=20000,
     )
     by_path = {entry["path"]: entry for entry in files}
     assert "AGENTS.md" in by_path
     assert "parametrize" in by_path["AGENTS.md"]["content"]
     assert "tests/test_calc.py" in by_path
+    assert "pages/login_page.py" in by_path
+    assert by_path["pages/login_page.py"]["kind"] == "support_code"
     assert "tests/generated/test_generated.py" not in by_path
     assert ".env" not in by_path
 
@@ -103,6 +119,95 @@ def test_project_tree_skips_generated_and_secrets(tmp_path: Path) -> None:
     assert "tests/test_calc.py" in tree
     assert "tests/generated/" not in tree
     assert ".env" not in tree
+
+
+def test_profiles_and_output_dirs(tmp_path: Path) -> None:
+    assert "pages/generated" in _profile_config("pytest-pom")["outputDirs"]
+    assert "api/generated" in _profile_config("pytest-api")["outputDirs"]
+
+    dirs = _resolve_output_dirs(
+        tmp_path, "tests/generated", "", _profile_config("pytest-pom")
+    )
+    rel = [directory.relative_to(tmp_path).as_posix() for directory in dirs]
+    assert rel[0] == "tests/generated"
+    assert "pages/generated" in rel
+
+    with pytest.raises(ValueError):
+        _resolve_output_dirs(tmp_path, "tests/generated", ".", _profile_config("custom"))
+
+
+def test_safe_output_maps_and_rejects(tmp_path: Path) -> None:
+    dirs = _resolve_output_dirs(
+        tmp_path, "tests/generated", "", _profile_config("pytest-api")
+    )
+    primary = dirs[0]
+    assert _safe_output(tmp_path, "test_x.py", dirs, primary) == (
+        tmp_path / "tests" / "generated" / "test_x.py"
+    ).resolve()
+    assert _safe_output(tmp_path, "api/generated/client.py", dirs, primary) == (
+        tmp_path / "api" / "generated" / "client.py"
+    ).resolve()
+    (tmp_path / "pages").mkdir()
+    with pytest.raises(ValueError):
+        _safe_output(tmp_path, "pages/x.py", dirs, primary)
+    with pytest.raises(ValueError):
+        _safe_output(tmp_path, "../evil.py", dirs, primary)
+
+
+def test_plan_changes_statuses_and_diff(tmp_path: Path) -> None:
+    primary = tmp_path / "tests" / "generated"
+    primary.mkdir(parents=True)
+    (primary / "existing.py").write_text("old\n", encoding="utf-8")
+    (primary / "same.py").write_text("same\n", encoding="utf-8")
+    changes = _plan_changes(
+        [
+            {"path": "tests/generated/new.py", "content": "new\n"},
+            {"path": "tests/generated/existing.py", "content": "new\n"},
+            {"path": "tests/generated/same.py", "content": "same\n"},
+        ],
+        tmp_path,
+        [primary],
+        primary,
+    )
+    by_path = {change["path"]: change for change in changes}
+    assert by_path["tests/generated/new.py"]["status"] == "create"
+    assert by_path["tests/generated/existing.py"]["status"] == "update"
+    assert by_path["tests/generated/same.py"]["status"] == "unchanged"
+    assert "b/tests/generated/existing.py" in by_path["tests/generated/existing.py"]["diff"]
+
+
+def test_validate_generated_syntax_and_rules() -> None:
+    classes = _validate_generated(
+        [{"path": "tests/generated/test_x.py", "content": "class X:\n    pass\n"}],
+        {"forbidClasses": True},
+    )
+    assert not classes["ok"]
+    assert classes["ruleViolations"]
+
+    broken = _validate_generated(
+        [{"path": "tests/generated/bad.py", "content": "def broken(:\n"}], {}
+    )
+    assert broken["syntaxErrors"]
+
+    parametrize = _validate_generated(
+        [{"path": "tests/generated/test_y.py", "content": "def test_y():\n    assert True\n"}],
+        {"requireParametrize": True},
+    )
+    assert parametrize["ruleViolations"]
+
+
+def test_extract_rules_from_agents() -> None:
+    files = [
+        {
+            "path": "AGENTS.md",
+            "kind": "convention",
+            "content": "- use parametrize\n1. no classes\n* reuse fixtures\n",
+        }
+    ]
+    rules = _extract_rules(files)
+    assert "use parametrize" in rules
+    assert "no classes" in rules
+    assert "reuse fixtures" in rules
 
 
 def test_new_nodes_registered() -> None:

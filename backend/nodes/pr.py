@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ast
 import asyncio
+import difflib
 import html as html_module
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -22,6 +25,85 @@ from .ai_backend import ask_json, ask_text, resolve_ai_settings
 from .analysis import analyze
 
 GITHUB_API = "https://api.github.com"
+
+CONTEXT_PROFILES: dict[str, dict[str, Any]] = {
+    "custom": {
+        "contextFiles": "",
+        "testGlobs": ["tests/**/test_*.py"],
+        "outputDirs": [],
+    },
+    "pytest-api": {
+        "contextFiles": (
+            "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,setup.cfg,"
+            "conftest.py,api/**/*.py,clients/**/*.py,factories/**/*.py,"
+            "schemas/**/*.py,services/**/*.py,utils/**/*.py"
+        ),
+        "testGlobs": ["tests/**/test_*.py"],
+        "outputDirs": [
+            "tests/generated",
+            "api/generated",
+            "clients/generated",
+            "factories/generated",
+        ],
+    },
+    "pytest-pom": {
+        "contextFiles": (
+            "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,setup.cfg,"
+            "conftest.py,pages/**/*.py,components/**/*.py,fixtures/**/*.py,"
+            "utils/**/*.py"
+        ),
+        "testGlobs": ["tests/**/test_*.py"],
+        "outputDirs": [
+            "tests/generated",
+            "pages/generated",
+            "components/generated",
+            "fixtures/generated",
+        ],
+    },
+    "playwright-pom": {
+        "contextFiles": (
+            "AGENTS.md,CLAUDE.md,README.md,playwright.config.ts,playwright.config.js,"
+            "tsconfig.json,package.json,pages/**/*.ts,components/**/*.ts,"
+            "fixtures/**/*.ts,utils/**/*.ts"
+        ),
+        "testGlobs": [
+            "tests/**/*.spec.ts",
+            "tests/**/*.spec.js",
+            "tests/**/test_*.ts",
+            "tests/**/test_*.js",
+        ],
+        "outputDirs": ["tests/generated", "pages/generated", "fixtures/generated"],
+    },
+    "postman": {
+        "contextFiles": (
+            "AGENTS.md,README.md,postman/**/*.json,collections/**/*.json,"
+            "environments/**/*.json"
+        ),
+        "testGlobs": [],
+        "outputDirs": ["postman/generated"],
+    },
+}
+
+_CONVENTION_NAMES = {
+    "agents.md",
+    "claude.md",
+    "readme.md",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+    "tsconfig.json",
+    "package.json",
+    "conftest.py",
+    "playwright.config.ts",
+    "playwright.config.js",
+    "jest.config.js",
+    "jest.config.ts",
+}
+
+
+def _profile_config(name: str) -> dict[str, Any]:
+    return CONTEXT_PROFILES.get(name, CONTEXT_PROFILES["custom"])
 
 
 # --------------------------------------------------------------------------- #
@@ -818,6 +900,7 @@ def _project_tree(root: Path, depth: int, max_entries: int) -> list[str]:
 def _project_context(
     root: Path,
     patterns: str,
+    test_globs: list[str],
     include_existing_tests: bool,
     max_files: int,
     per_file_chars: int,
@@ -856,11 +939,17 @@ def _project_context(
             continue
         for path in sorted(root.glob(pattern)):
             if path.is_file():
-                add(path, "convention")
+                kind = (
+                    "convention"
+                    if path.name.lower() in _CONVENTION_NAMES
+                    else "support_code"
+                )
+                add(path, kind)
     if include_existing_tests:
-        for path in sorted(root.glob("tests/**/test_*.py")):
-            if path.is_file():
-                add(path, "existing_test")
+        for pattern in test_globs or ["tests/**/test_*.py"]:
+            for path in sorted(root.glob(pattern)):
+                if path.is_file():
+                    add(path, "existing_test")
 
     if total_chars and total_chars > 0:
         total = 0
@@ -876,6 +965,210 @@ def _project_context(
             total += len(content)
         files = capped
     return files
+
+
+def _extract_rules(context_files: list[dict[str, str]]) -> list[str]:
+    rules: list[str] = []
+    for entry in context_files:
+        if entry.get("kind") != "convention":
+            continue
+        if Path(entry["path"]).name.lower() not in ("agents.md", "claude.md"):
+            continue
+        for line in entry["content"].splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("- ", "* ")):
+                rules.append(stripped[2:].strip())
+            elif re.match(r"^\d+\.\s+", stripped):
+                rules.append(re.sub(r"^\d+\.\s+", "", stripped).strip())
+    return list(dict.fromkeys(rule for rule in rules if rule))[:100]
+
+
+def _resolve_output_dirs(
+    project_root: Path,
+    primary_tests_dir: str,
+    output_dirs_raw: str,
+    profile: dict[str, Any],
+) -> list[Path]:
+    if output_dirs_raw.strip():
+        items = [item.strip() for item in output_dirs_raw.split(",") if item.strip()]
+    elif profile.get("outputDirs"):
+        items = list(profile["outputDirs"])
+    else:
+        items = [primary_tests_dir]
+
+    resolved: list[Path] = []
+    for item in items:
+        path = Path(item)
+        if not path.is_absolute():
+            path = project_root / path
+        path = path.resolve()
+        if path == project_root or project_root not in path.parents:
+            raise ValueError(f"Output dir must be inside projectRoot: {item}")
+        if path not in resolved:
+            resolved.append(path)
+
+    primary = Path(primary_tests_dir)
+    if not primary.is_absolute():
+        primary = project_root / primary
+    primary = primary.resolve()
+    if primary != project_root and project_root in primary.parents and primary not in resolved:
+        resolved.insert(0, primary)
+    return resolved
+
+
+def _safe_output(
+    project_root: Path,
+    relative: str,
+    output_dirs: list[Path],
+    primary_dir: Path,
+) -> Path:
+    raw = Path(str(relative or "").strip())
+    if str(raw) in ("", "."):
+        raise ValueError("Autotest path is empty")
+    dirs = [directory.resolve() for directory in output_dirs]
+
+    def inside(candidate: Path) -> bool:
+        return any(
+            candidate == directory or directory in candidate.parents for directory in dirs
+        )
+
+    if raw.is_absolute():
+        candidate = raw.resolve()
+        if not inside(candidate):
+            raise ValueError(f"Autotest path escapes allowed output dirs: {relative}")
+        return candidate
+
+    project_candidate = (project_root / raw).resolve()
+    if inside(project_candidate):
+        return project_candidate
+
+    first = raw.parts[0] if raw.parts else ""
+    if first and (project_root / first).exists():
+        raise ValueError(
+            f"Path '{relative}' points to an existing project path outside allowed output "
+            f"dirs: {[str(d.relative_to(project_root)) for d in dirs]}"
+        )
+
+    legacy_candidate = (primary_dir / raw).resolve()
+    if inside(legacy_candidate):
+        return legacy_candidate
+
+    raise ValueError(f"Autotest path escapes allowed output dirs: {relative}")
+
+
+def _unified_diff(old: str, new: str, path: str, max_chars: int = 4000) -> str:
+    diff = list(
+        difflib.unified_diff(
+            old.splitlines(),
+            new.splitlines(),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+    text = "\n".join(diff)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n... [truncated]"
+    return text
+
+
+def _plan_changes(
+    files: list[dict[str, Any]],
+    project_root: Path,
+    output_dirs: list[Path],
+    primary_dir: Path,
+) -> list[dict[str, Any]]:
+    changes: list[dict[str, Any]] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        relative = str(entry.get("path") or "").strip()
+        content = entry.get("content")
+        if not relative or not isinstance(content, str):
+            continue
+        target = _safe_output(project_root, relative, output_dirs, primary_dir)
+        try:
+            display_path = target.relative_to(project_root).as_posix()
+        except ValueError:
+            display_path = target.as_posix()
+        exists = target.exists()
+        old = target.read_text(encoding="utf-8", errors="replace") if exists else ""
+        if exists and old == content:
+            status = "unchanged"
+        elif exists:
+            status = "update"
+        else:
+            status = "create"
+        changes.append(
+            {
+                "path": display_path,
+                "status": status,
+                "diff": _unified_diff(old, content, display_path)
+                if exists and old != content
+                else "",
+                "content": content,
+                "target": target,
+            }
+        )
+    return changes
+
+
+def _validate_generated(
+    changes: list[dict[str, Any]], params: dict[str, Any]
+) -> dict[str, Any]:
+    syntax_errors: list[str] = []
+    rule_violations: list[str] = []
+    forbid_classes = _as_bool(params.get("forbidClasses"), False)
+    require_parametrize = _as_bool(params.get("requireParametrize"), False)
+    forbid_network = _as_bool(params.get("forbidNetwork"), False)
+
+    for change in changes:
+        path = change["path"]
+        content = change["content"]
+        if path.endswith(".py"):
+            try:
+                ast.parse(content)
+            except SyntaxError as error:
+                syntax_errors.append(f"{path}: {error.msg} (line {error.lineno})")
+            if forbid_classes and re.search(r"^\s*class\s+\w+", content, re.MULTILINE):
+                rule_violations.append(f"{path}: classes are not allowed")
+            if (
+                require_parametrize
+                and re.search(r"^\s*def test_", content, re.MULTILINE)
+                and "@pytest.mark.parametrize" not in content
+            ):
+                rule_violations.append(f"{path}: @pytest.mark.parametrize is required")
+            if forbid_network and re.search(
+                r"\b(requests|httpx|urllib|subprocess|socket)\.", content
+            ):
+                rule_violations.append(f"{path}: network/subprocess usage is forbidden")
+    return {
+        "ok": not syntax_errors and not rule_violations,
+        "syntaxErrors": syntax_errors,
+        "ruleViolations": rule_violations,
+    }
+
+
+def _ensure_packages(
+    target: Path, project_root: Path, output_dirs: list[Path]
+) -> list[str]:
+    created: list[str] = []
+    if target.suffix != ".py":
+        return created
+    for directory in output_dirs:
+        if target == directory or directory in target.parents:
+            if "tests" in directory.parts:
+                continue
+            current = target.parent
+            while True:
+                init = current / "__init__.py"
+                if not init.exists():
+                    init.write_text("", encoding="utf-8")
+                    created.append(init.relative_to(project_root).as_posix())
+                if current == directory or current == project_root:
+                    break
+                current = current.parent
+    return created
 
 
 def _register_generate_autotests() -> None:
@@ -899,17 +1192,39 @@ def _register_generate_autotests() -> None:
         base = base.resolve()
         extra = str(context.params.get("extraInstructions") or "")
 
+        profile_name = str(context.params.get("contextProfile") or "custom")
+        profile = _profile_config(profile_name)
+        output_dirs = _resolve_output_dirs(
+            project_root,
+            tests_dir_raw,
+            str(context.params.get("outputDirs") or ""),
+            profile,
+        )
+        output_dirs_rel = [
+            directory.relative_to(project_root).as_posix()
+            if directory != project_root and project_root in directory.parents
+            else str(directory)
+            for directory in output_dirs
+        ]
+        primary_dir = output_dirs[0] if output_dirs else base
+
         read_context = _as_bool(context.params.get("readProjectContext"), True)
         tree: list[str] = []
         context_files: list[dict[str, str]] = []
+        rules: list[str] = []
         if read_context:
-            patterns = str(
-                context.params.get("contextFiles")
-                or "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,setup.cfg,conftest.py"
-            )
+            user_patterns = str(context.params.get("contextFiles") or "").strip()
+            profile_patterns = str(profile.get("contextFiles") or "").strip()
+            patterns = ",".join(item for item in (profile_patterns, user_patterns) if item)
+            if not patterns:
+                patterns = (
+                    "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,"
+                    "setup.cfg,conftest.py"
+                )
             context_files = _project_context(
                 project_root,
                 patterns,
+                list(profile.get("testGlobs") or []),
                 _as_bool(context.params.get("includeExistingTests"), True),
                 _as_int(context.params.get("contextMaxFiles"), 20),
                 _as_int(context.params.get("contextFileChars"), 6000),
@@ -920,21 +1235,29 @@ def _register_generate_autotests() -> None:
                 _as_int(context.params.get("contextTreeDepth"), 3),
                 _as_int(context.params.get("contextTreeEntries"), 200),
             )
+            rules = _extract_rules(context_files)
 
         system = (
             "You are a senior test automation engineer. Write runnable autotests that implement "
             "the provided test cases. Return ONLY valid JSON with this shape: "
             '{"files": [{"path": string, "content": string}], "notes": [string]}. '
             f"Framework: {framework}. Language: {language}. "
-            f"Each file path must be relative to the output directory '{tests_dir_raw}'. "
-            "Never return absolute paths and never use '..'. "
-            "Write complete files including imports. Tests must be self-contained and runnable. "
+            f"Allowed output directories (relative to projectRoot): {output_dirs_rel}. "
+            "For each file, 'path' MUST be relative to projectRoot and MUST start with one of "
+            "the allowed output directories. Never return absolute paths and never use '..'. "
+            "Put test files under the primary tests output directory; when you need new page "
+            "objects, endpoint clients, factories, fixtures or schemas, put them in the matching "
+            "allowed output directory and import them using the project's package style. "
+            "Write complete files including imports and package __init__ files when creating "
+            "new Python packages. Tests must be self-contained and runnable. "
             "IMPORTANT: follow the project's existing architecture and conventions EXACTLY — "
-            "file layout, naming, imports, fixtures and assertion style. Reuse existing helpers "
-            "and fixtures from architecture.existingTests and architecture.conventions. "
-            "Do not invent a new test structure. "
+            "file layout, naming, imports, POM/endpoint-factory patterns, fixtures and assertion "
+            "style. Reuse existing helpers from architecture.supportCode and "
+            "architecture.existingTests. Do not invent a new test structure. "
             "Do not include explanations outside the JSON."
         )
+        if rules:
+            system += " MANDATORY PROJECT RULES:\n- " + "\n- ".join(rules[:60])
         if extra:
             system += f" Additional instructions: {extra}"
 
@@ -942,7 +1265,7 @@ def _register_generate_autotests() -> None:
             {
                 "framework": framework,
                 "language": language,
-                "outputDirectory": tests_dir_raw,
+                "outputDirectories": output_dirs_rel,
                 "projectRoot": str(project_root),
                 "feature": {
                     "title": upstream.get("title"),
@@ -951,10 +1274,16 @@ def _register_generate_autotests() -> None:
                 },
                 "architecture": {
                     "tree": tree,
+                    "rules": rules,
                     "conventions": [
                         {"path": entry["path"], "content": entry["content"]}
                         for entry in context_files
                         if entry["kind"] == "convention"
+                    ],
+                    "supportCode": [
+                        {"path": entry["path"], "content": entry["content"]}
+                        for entry in context_files
+                        if entry["kind"] == "support_code"
                     ],
                     "existingTests": [
                         {"path": entry["path"], "content": entry["content"]}
@@ -972,19 +1301,21 @@ def _register_generate_autotests() -> None:
             if len(context_files) > 8:
                 names += f", … (+{len(context_files) - 8})"
             context.log(
-                f"AI autotests: read project context: {len(context_files)} files, "
-                f"{len(tree)} tree entries ({names or 'none'})"
+                f"AI autotests: read project context (profile={profile_name}): "
+                f"{len(context_files)} files, {len(tree)} tree entries, {len(rules)} rules "
+                f"({names or 'none'})"
             )
             _emit_event(
                 context,
                 "autotests",
                 "status",
-                f"read project context: {len(context_files)} files, {len(tree)} tree entries",
+                f"read project context: {len(context_files)} files, {len(tree)} tree entries, "
+                f"{len(rules)} rules",
             )
 
         context.log(
             f"AI autotests: provider={settings.provider}, model={settings.model or 'default'}, "
-            f"framework={framework}, testCases={len(test_cases)}, testsDir={base}"
+            f"framework={framework}, testCases={len(test_cases)}, outputs={output_dirs_rel}"
         )
         payload = await ask_json(
             settings,
@@ -1000,39 +1331,104 @@ def _register_generate_autotests() -> None:
         if not isinstance(files, list) or not files:
             raise ValueError(f"AI returned no autotest files: {str(payload)[:400]}")
 
-        if _as_bool(context.params.get("cleanFirst"), False) and base.exists():
-            for existing in base.rglob("*"):
-                if existing.is_file() and existing.suffix in (".py", ".js", ".ts", ".json"):
-                    existing.unlink()
-
-        base.mkdir(parents=True, exist_ok=True)
-        written: list[str] = []
-        for entry in files:
-            if not isinstance(entry, dict):
-                continue
-            relative = str(entry.get("path") or "").strip()
-            content = entry.get("content")
-            if not relative or not isinstance(content, str):
-                continue
-            target = _safe_target(base, relative)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            written.append(str(target.relative_to(project_root)) if target.is_relative_to(project_root) else str(target))
-            _emit_event(context, "autotests", "status", f"wrote {relative} ({len(content)} chars)")
-
-        if not written:
+        dry_run = _as_bool(context.params.get("dryRun"), False)
+        changes = _plan_changes(files, project_root, output_dirs, primary_dir)
+        if not changes:
             raise ValueError("AI response contained no valid files to write")
 
-        context.log(f"Записано файлов автотестов: {len(written)} в {base}")
-        _emit_event(context, "autotests", "done", f"{len(written)} file(s) written to {base}")
+        if _as_bool(context.params.get("cleanFirst"), False) and not dry_run:
+            for directory in output_dirs:
+                if not directory.exists():
+                    continue
+                for existing in directory.rglob("*"):
+                    if existing.is_file() and existing.suffix in (
+                        ".py",
+                        ".js",
+                        ".ts",
+                        ".tsx",
+                        ".jsx",
+                        ".json",
+                    ):
+                        existing.unlink()
+
+        written: list[str] = []
+        created_packages: list[str] = []
+        if not dry_run:
+            for change in changes:
+                if change["status"] == "unchanged":
+                    written.append(change["path"])
+                    continue
+                target: Path = change["target"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(change["content"], encoding="utf-8")
+                written.append(change["path"])
+                created_packages.extend(_ensure_packages(target, project_root, output_dirs))
+                _emit_event(
+                    context,
+                    "autotests",
+                    "status",
+                    f"wrote {change['path']} ({len(change['content'])} chars)",
+                )
+
+        validator: dict[str, Any] = {"ok": True, "syntaxErrors": [], "ruleViolations": []}
+        if _as_bool(context.params.get("validateGenerated"), True):
+            validator = _validate_generated(changes, context.params)
+            if not validator["ok"]:
+                problems = validator["syntaxErrors"] + validator["ruleViolations"]
+                context.log(
+                    f"AI autotests validation issues: syntax={len(validator['syntaxErrors'])}, "
+                    f"rules={len(validator['ruleViolations'])}"
+                )
+                _emit_event(context, "autotests", "error", "validation: " + "; ".join(problems[:6]))
+                if _as_bool(context.params.get("failOnValidationError"), False):
+                    raise ValueError(
+                        "Generated autotests failed validation: " + "; ".join(problems)
+                    )
+
+        statuses: dict[str, int] = {}
+        for change in changes:
+            statuses[change["status"]] = statuses.get(change["status"], 0) + 1
+        if dry_run:
+            planned = ", ".join(
+                f"{change['path']} ({change['status']})" for change in changes[:10]
+            )
+            if len(changes) > 10:
+                planned += f", … (+{len(changes) - 10})"
+            context.log(f"Dry-run planned files: {planned}")
+            _emit_event(context, "autotests", "status", f"dry-run: {planned}")
+        context.log(
+            f"Автотесты ({'dry-run' if dry_run else 'записаны'}): "
+            f"{len(changes)} файлов {statuses}, validation={'ok' if validator['ok'] else 'issues'}"
+        )
+        _emit_event(
+            context,
+            "autotests",
+            "done",
+            f"{'planned' if dry_run else 'written'} {len(changes)} file(s), "
+            f"validation={'ok' if validator['ok'] else 'issues'}",
+        )
         return {
             "main": [
                 Item(
                     json={
                         **upstream,
                         "autotestFiles": written,
+                        "plannedFiles": [change["path"] for change in changes],
+                        "changes": [
+                            {
+                                "path": change["path"],
+                                "status": change["status"],
+                                "diff": change["diff"],
+                            }
+                            for change in changes
+                        ],
                         "autotestNotes": notes or [],
-                        "testsDir": str(base),
+                        "createdPackages": created_packages,
+                        "validation": validator,
+                        "dryRun": dry_run,
+                        "contextProfile": profile_name,
+                        "outputDirs": output_dirs_rel,
+                        "testsDir": str(primary_dir),
                         "framework": framework,
                         "autotestsProvider": settings.provider,
                     }
@@ -1169,6 +1565,84 @@ def _register_generate_autotests() -> None:
                     type="number",
                     default=200,
                     description="Максимум строк дерева. Пример: 200",
+                ),
+                NodeProperty(
+                    name="contextProfile",
+                    display_name="Architecture profile",
+                    type="options",
+                    default="custom",
+                    options=[
+                        {"label": "Custom", "value": "custom"},
+                        {"label": "Python API (clients/factories)", "value": "pytest-api"},
+                        {"label": "Python POM (pages/components)", "value": "pytest-pom"},
+                        {"label": "Playwright POM", "value": "playwright-pom"},
+                        {"label": "Postman", "value": "postman"},
+                    ],
+                    description=(
+                        "Профиль архитектуры: задаёт контекст и разрешённые папки вывода. "
+                        "Пример: pytest-api"
+                    ),
+                ),
+                NodeProperty(
+                    name="outputDirs",
+                    display_name="Output dirs (comma-separated)",
+                    type="string",
+                    default="",
+                    description=(
+                        "Разрешённые папки для записи (от projectRoot). Пусто = из профиля. "
+                        "Пример: tests/generated,pages/generated,api/generated"
+                    ),
+                ),
+                NodeProperty(
+                    name="dryRun",
+                    display_name="Dry run (no writes)",
+                    type="boolean",
+                    default=False,
+                    description=(
+                        "Только сгенерировать и показать изменения (diff), без записи. "
+                        "Пример: true"
+                    ),
+                ),
+                NodeProperty(
+                    name="validateGenerated",
+                    display_name="Validate generated files",
+                    type="boolean",
+                    default=True,
+                    description="Проверять синтаксис и правила после генерации. Пример: true",
+                ),
+                NodeProperty(
+                    name="failOnValidationError",
+                    display_name="Fail on validation error",
+                    type="boolean",
+                    default=False,
+                    description="Падать, если валидация нашла ошибки. Пример: false",
+                ),
+                NodeProperty(
+                    name="requireParametrize",
+                    display_name="Require parametrize",
+                    type="boolean",
+                    default=False,
+                    description=(
+                        "Требовать @pytest.mark.parametrize для табличных тестов. "
+                        "Пример: true"
+                    ),
+                ),
+                NodeProperty(
+                    name="forbidClasses",
+                    display_name="Forbid test classes",
+                    type="boolean",
+                    default=False,
+                    description="Запретить классы в сгенерированных тестах. Пример: true",
+                ),
+                NodeProperty(
+                    name="forbidNetwork",
+                    display_name="Forbid network/subprocess",
+                    type="boolean",
+                    default=False,
+                    description=(
+                        "Запретить requests/httpx/subprocess/socket в сгенерированном коде. "
+                        "Пример: true"
+                    ),
                 ),
                 _timeout_property(),
             ],
@@ -1444,6 +1918,14 @@ def _register_full_report() -> None:
                 },
                 "testCases": test_cases,
                 "autotestFiles": upstream.get("autotestFiles") or [],
+                "generation": {
+                    "contextProfile": upstream.get("contextProfile"),
+                    "outputDirs": upstream.get("outputDirs"),
+                    "dryRun": upstream.get("dryRun"),
+                    "changes": upstream.get("changes"),
+                    "createdPackages": upstream.get("createdPackages"),
+                    "validation": upstream.get("validation"),
+                },
                 "runSummary": upstream.get("summary"),
                 "analysis": {
                     "shortSummary": (upstream.get("analysis") or {}).get("shortSummary"),
@@ -1468,9 +1950,13 @@ def _register_full_report() -> None:
                 "were written and how they performed. Include sections: What changed, Test "
                 "case coverage, Autotests, Results, Problems and risks, Recommendations. "
                 "Use ONLY facts from the provided JSON. The fields runSummary, tests, "
-                "failedTests and exitCode are authoritative. Never claim a test passed if it "
-                "is in failedTests. List every failed test and its error. Do not invent "
-                "results. If all tests passed, say so explicitly with the counts. "
+                "failedTests, exitCode and generation.validation are authoritative. Never claim "
+                "a test passed if it is in failedTests. List every failed test and its error. "
+                "Describe how the generated autotests follow the project's architecture and "
+                "conventions, list generation.changes (create/update/unchanged) and any "
+                "syntaxErrors or ruleViolations. Never claim full architecture compliance if "
+                "generation.validation is not ok. Do not invent results. If all tests passed, "
+                "say so explicitly with the counts. "
                 f"Write in language '{language}'. Return only the Markdown, no code fences."
             )
             failed_count = sum(1 for test in tests if not test.get("passed"))
