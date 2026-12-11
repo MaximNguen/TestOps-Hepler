@@ -60,6 +60,14 @@
         "projectRoot": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project",
         "cleanFirst": true,
         "extraInstructions": "Generate ONE file named test_discount.py using 'import pytest' and 'from app.discount import apply_discount, final_price, bulk_discount'. No network, AI, subprocess or inspect/introspection. Tests must be deterministic and MUST PASS on the current code. Exact behavior: apply_discount(price, percent) raises ValueError for price<0 and for percent<0 or percent>100; returns round(price*(1-percent/100), 2); examples: (100,10)->90.0, (100,0)->100.0, (100,100)->0.0, (19.99,15)->16.99. final_price(price, percent, tax_percent=0) raises ValueError for tax_percent<0; applies discount then tax and rounds to 2; examples: (100,10,0)->90.0, (100,10,20)->108.0. bulk_discount(total, items) raises ValueError for total<0 or items<0; items>=10 -> round(total*0.9, 2) else round(total, 2); examples: (100,9)->100.0, (100,10)->90.0, (50,10)->45.0. Write 15-20 focused tests.",
+        "readProjectContext": true,
+        "contextFiles": "AGENTS.md,README.md,pytest.ini,conftest.py",
+        "includeExistingTests": true,
+        "contextMaxFiles": 20,
+        "contextMaxChars": 20000,
+        "contextFileChars": 6000,
+        "contextTreeDepth": 3,
+        "contextTreeEntries": 200,
         "timeoutSeconds": 0
       }
     },

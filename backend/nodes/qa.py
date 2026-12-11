@@ -340,6 +340,10 @@ def _register_test_plan() -> None:
                         }
                     )
 
+            context.log(
+                f"AI test plan: provider={settings.provider}, model={settings.model or 'default'}, "
+                f"inputItems={len(context.input)}"
+            )
             try:
                 plan = await ask_json(
                     settings,

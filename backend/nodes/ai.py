@@ -110,6 +110,10 @@ def _register_agent() -> None:
                     }
                 )
 
+        context.log(
+            f"AI agent: provider={settings.provider}, model={settings.model or 'default'}, "
+            f"inputItems={len(context.input)}"
+        )
         content = await ask_text(
             settings,
             [
@@ -278,6 +282,10 @@ def _register_summarize_results() -> None:
                             }
                         )
 
+                context.log(
+                    f"AI summarize: provider={settings.provider}, model={settings.model or 'default'}, "
+                    f"tests={len(tests)}"
+                )
                 try:
                     ai_result = await ask_json(
                         settings,

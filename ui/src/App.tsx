@@ -5,6 +5,7 @@ import type {
   AiEventLog,
   CredentialSummary,
   JsonObject,
+  LogEntry,
   NodeCatalogEntry,
   Run,
   RunEvent,
@@ -23,9 +24,13 @@ import { exportWorkflowFile, unwrapImportedWorkflow } from "./exportWorkflow";
 
 type IncomingEvent = RunEvent | { type: "snapshot"; run: Run };
 
-function logsFromRun(run: Run): string[] {
+function logsFromRun(run: Run): LogEntry[] {
   return run.nodeRuns.flatMap((node) =>
-    node.logs.map((line) => `[${node.nodeId.slice(0, 6)}] ${line}`),
+    node.logs.map((line) => ({
+      nodeId: node.nodeId,
+      label: node.name,
+      text: line,
+    })),
   );
 }
 
@@ -47,7 +52,7 @@ export function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
   const [run, setRun] = useState<Run | null>(null);
-  const [logs, setLogs] = useState<string[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [aiEvents, setAiEvents] = useState<Record<string, AiEventLog[]>>({});
   const [starting, setStarting] = useState(false);
   const [activeChildRunId, setActiveChildRunId] = useState<string | null>(null);
@@ -222,7 +227,11 @@ export function App() {
       case "log":
         setLogs((previous) => [
           ...previous,
-          `[${event.nodeId?.slice(0, 6) ?? "engine"}] ${event.message}`,
+          {
+            nodeId: event.nodeId ?? "engine",
+            label: event.nodeName ?? event.nodeId?.slice(0, 6) ?? "engine",
+            text: event.message,
+          },
         ]);
         break;
       case "ai": {
@@ -242,6 +251,18 @@ export function App() {
             [event.nodeId]: next.length > 2000 ? next.slice(next.length - 2000) : next,
           };
         });
+        const time = new Date(entry.ts).toLocaleTimeString();
+        const text =
+          entry.text.length > 800 ? `${entry.text.slice(0, 800)}…` : entry.text;
+        setLogs((previous) => [
+          ...previous,
+          {
+            nodeId: event.nodeId,
+            label: event.nodeName ?? event.nodeId.slice(0, 6),
+            time,
+            text: `AI ${entry.stage}/${entry.kind}: ${text}`,
+          },
+        ]);
         break;
       }
       default:

@@ -646,6 +646,11 @@ def _register_generate_test_cases() -> None:
             ensure_ascii=False,
         )
 
+        context.log(
+            f"AI test cases: provider={settings.provider}, model={settings.model or 'default'}, "
+            f"diff={len(diff_text)} chars, "
+            f"description={len(str(upstream.get('description') or ''))} chars"
+        )
         payload = await ask_json(
             settings,
             [
@@ -749,6 +754,130 @@ def _safe_target(base: Path, relative: str) -> Path:
     return candidate
 
 
+IGNORED_CONTEXT_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "data",
+    "reports",
+    "generated",
+    ".tmp",
+    ".playwright-mcp",
+}
+
+
+def _is_secret_file(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        lowered == "credentials.json"
+        or lowered.startswith(".env")
+        or lowered.endswith((".pem", ".key", ".p12", ".pfx"))
+    )
+
+
+def _project_tree(root: Path, depth: int, max_entries: int) -> list[str]:
+    entries: list[str] = []
+
+    def walk(directory: Path, level: int) -> None:
+        if level > depth or len(entries) >= max_entries:
+            return
+        try:
+            children = sorted(
+                directory.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())
+            )
+        except OSError:
+            return
+        for child in children:
+            if len(entries) >= max_entries:
+                return
+            name = child.name
+            if _is_secret_file(name):
+                continue
+            if child.is_dir():
+                if name in IGNORED_CONTEXT_DIRS or name.startswith("."):
+                    continue
+                entries.append(f"{child.relative_to(root).as_posix()}/")
+                walk(child, level + 1)
+            else:
+                entries.append(child.relative_to(root).as_posix())
+
+    walk(root, 1)
+    return entries
+
+
+def _project_context(
+    root: Path,
+    patterns: str,
+    include_existing_tests: bool,
+    max_files: int,
+    per_file_chars: int,
+    total_chars: int,
+) -> list[dict[str, str]]:
+    files: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(path: Path, kind: str) -> None:
+        if len(files) >= max_files:
+            return
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return
+        key = relative.as_posix()
+        parts = relative.parts
+        if key in seen or _is_secret_file(path.name):
+            return
+        if any(part in IGNORED_CONTEXT_DIRS for part in parts) or "generated" in parts:
+            return
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        if "\x00" in content:
+            return
+        if per_file_chars and len(content) > per_file_chars:
+            content = content[:per_file_chars] + "\n... [truncated]"
+        seen.add(key)
+        files.append({"path": key, "kind": kind, "content": content})
+
+    for raw_pattern in patterns.split(","):
+        pattern = raw_pattern.strip()
+        if not pattern:
+            continue
+        for path in sorted(root.glob(pattern)):
+            if path.is_file():
+                add(path, "convention")
+    if include_existing_tests:
+        for path in sorted(root.glob("tests/**/test_*.py")):
+            if path.is_file():
+                add(path, "existing_test")
+
+    if total_chars and total_chars > 0:
+        total = 0
+        capped: list[dict[str, str]] = []
+        for entry in files:
+            if total >= total_chars:
+                break
+            remaining = total_chars - total
+            content = entry["content"]
+            if len(content) > remaining:
+                content = content[:remaining] + "\n... [truncated]"
+            capped.append({**entry, "content": content})
+            total += len(content)
+        files = capped
+    return files
+
+
 def _register_generate_autotests() -> None:
     async def execute(context: NodeContext) -> dict[str, list[Item]]:
         upstream = _merged_input(context)
@@ -770,6 +899,28 @@ def _register_generate_autotests() -> None:
         base = base.resolve()
         extra = str(context.params.get("extraInstructions") or "")
 
+        read_context = _as_bool(context.params.get("readProjectContext"), True)
+        tree: list[str] = []
+        context_files: list[dict[str, str]] = []
+        if read_context:
+            patterns = str(
+                context.params.get("contextFiles")
+                or "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,setup.cfg,conftest.py"
+            )
+            context_files = _project_context(
+                project_root,
+                patterns,
+                _as_bool(context.params.get("includeExistingTests"), True),
+                _as_int(context.params.get("contextMaxFiles"), 20),
+                _as_int(context.params.get("contextFileChars"), 6000),
+                _as_int(context.params.get("contextMaxChars"), 20000),
+            )
+            tree = _project_tree(
+                project_root,
+                _as_int(context.params.get("contextTreeDepth"), 3),
+                _as_int(context.params.get("contextTreeEntries"), 200),
+            )
+
         system = (
             "You are a senior test automation engineer. Write runnable autotests that implement "
             "the provided test cases. Return ONLY valid JSON with this shape: "
@@ -778,6 +929,10 @@ def _register_generate_autotests() -> None:
             f"Each file path must be relative to the output directory '{tests_dir_raw}'. "
             "Never return absolute paths and never use '..'. "
             "Write complete files including imports. Tests must be self-contained and runnable. "
+            "IMPORTANT: follow the project's existing architecture and conventions EXACTLY — "
+            "file layout, naming, imports, fixtures and assertion style. Reuse existing helpers "
+            "and fixtures from architecture.existingTests and architecture.conventions. "
+            "Do not invent a new test structure. "
             "Do not include explanations outside the JSON."
         )
         if extra:
@@ -794,11 +949,43 @@ def _register_generate_autotests() -> None:
                     "description": upstream.get("description"),
                     "files": [entry.get("path") for entry in upstream.get("files") or []],
                 },
+                "architecture": {
+                    "tree": tree,
+                    "conventions": [
+                        {"path": entry["path"], "content": entry["content"]}
+                        for entry in context_files
+                        if entry["kind"] == "convention"
+                    ],
+                    "existingTests": [
+                        {"path": entry["path"], "content": entry["content"]}
+                        for entry in context_files
+                        if entry["kind"] == "existing_test"
+                    ],
+                },
                 "testCases": test_cases,
             },
             ensure_ascii=False,
         )
 
+        if read_context:
+            names = ", ".join(entry["path"] for entry in context_files[:8])
+            if len(context_files) > 8:
+                names += f", … (+{len(context_files) - 8})"
+            context.log(
+                f"AI autotests: read project context: {len(context_files)} files, "
+                f"{len(tree)} tree entries ({names or 'none'})"
+            )
+            _emit_event(
+                context,
+                "autotests",
+                "status",
+                f"read project context: {len(context_files)} files, {len(tree)} tree entries",
+            )
+
+        context.log(
+            f"AI autotests: provider={settings.provider}, model={settings.model or 'default'}, "
+            f"framework={framework}, testCases={len(test_cases)}, testsDir={base}"
+        )
         payload = await ask_json(
             settings,
             [
@@ -914,6 +1101,74 @@ def _register_generate_autotests() -> None:
                     description=(
                         "Доп. указания модели. Пример: Импортируй backend как from nodes.pr import ..."
                     ),
+                ),
+                NodeProperty(
+                    name="readProjectContext",
+                    display_name="Read project structure",
+                    type="boolean",
+                    default=True,
+                    description=(
+                        "Читать структуру проекта, конвенции и существующие тесты. "
+                        "Пример: true"
+                    ),
+                ),
+                NodeProperty(
+                    name="contextFiles",
+                    display_name="Convention files",
+                    type="string",
+                    default=(
+                        "AGENTS.md,CLAUDE.md,README.md,pyproject.toml,pytest.ini,"
+                        "setup.cfg,conftest.py"
+                    ),
+                    description=(
+                        "Файлы/ glob-маски с конвенциями (через запятую). "
+                        "Пример: AGENTS.md,tests/conftest.py,pyproject.toml"
+                    ),
+                ),
+                NodeProperty(
+                    name="includeExistingTests",
+                    display_name="Include existing tests",
+                    type="boolean",
+                    default=True,
+                    description=(
+                        "Добавлять в контекст существующие tests/**/test_*.py "
+                        "(кроме tests/generated). Пример: true"
+                    ),
+                ),
+                NodeProperty(
+                    name="contextMaxFiles",
+                    display_name="Max context files",
+                    type="number",
+                    default=20,
+                    description="Максимум файлов контекста. Пример: 20",
+                ),
+                NodeProperty(
+                    name="contextMaxChars",
+                    display_name="Max context chars (0 = all)",
+                    type="number",
+                    default=20000,
+                    description="0 — без лимита. Пример: 20000",
+                ),
+                NodeProperty(
+                    name="contextFileChars",
+                    display_name="Max chars per file",
+                    type="number",
+                    default=6000,
+                    description="Обрезка каждого файла контекста. Пример: 6000",
+                ),
+                NodeProperty(
+                    name="contextTreeDepth",
+                    display_name="Tree depth",
+                    type="number",
+                    default=3,
+                    description="Глубина дерева проекта. Пример: 3",
+                ),
+                NodeProperty(
+                    name="contextTreeEntries",
+                    display_name="Max tree entries",
+                    type="number",
+                    default=200,
+                    description="Максимум строк дерева. Пример: 200",
                 ),
                 _timeout_property(),
             ],
@@ -1217,6 +1472,11 @@ def _register_full_report() -> None:
                 "is in failedTests. List every failed test and its error. Do not invent "
                 "results. If all tests passed, say so explicitly with the counts. "
                 f"Write in language '{language}'. Return only the Markdown, no code fences."
+            )
+            failed_count = sum(1 for test in tests if not test.get("passed"))
+            context.log(
+                f"AI report: provider={settings.provider}, model={settings.model or 'default'}, "
+                f"tests={len(tests)}, failed={failed_count}"
             )
             try:
                 markdown = await ask_text(

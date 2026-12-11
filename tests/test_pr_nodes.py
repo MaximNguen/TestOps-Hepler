@@ -7,7 +7,12 @@ import pytest
 from engine.registry import has_definition
 from nodes.ai_backend import _merge_chunks
 from nodes.ai_client import _extract_json
-from nodes.pr import _parse_junit, _safe_target
+from nodes.pr import (
+    _parse_junit,
+    _project_context,
+    _project_tree,
+    _safe_target,
+)
 
 
 JUNIT = """<?xml version="1.0" encoding="UTF-8"?>
@@ -61,6 +66,43 @@ def test_merge_chunks() -> None:
     assert _merge_chunks(["abc", "abc"]) == "abc"
     assert _merge_chunks(["Hel", "Hello", "Hello world"]) == "Hello world"
     assert _merge_chunks(["a", "b", "c"]) == "a\nb\nc"
+
+
+def test_project_context_reads_conventions_and_tests(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("# Conventions\nUse parametrize.\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "def test_one():\n    assert True\n", encoding="utf-8"
+    )
+    (tmp_path / "tests" / "generated").mkdir()
+    (tmp_path / "tests" / "generated" / "test_generated.py").write_text(
+        "def test_gen():\n    assert True\n", encoding="utf-8"
+    )
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    files = _project_context(
+        tmp_path, "AGENTS.md,.env", True, max_files=20, per_file_chars=6000, total_chars=20000
+    )
+    by_path = {entry["path"]: entry for entry in files}
+    assert "AGENTS.md" in by_path
+    assert "parametrize" in by_path["AGENTS.md"]["content"]
+    assert "tests/test_calc.py" in by_path
+    assert "tests/generated/test_generated.py" not in by_path
+    assert ".env" not in by_path
+
+
+def test_project_tree_skips_generated_and_secrets(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_calc.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests" / "generated").mkdir()
+    (tmp_path / "tests" / "generated" / "test_generated.py").write_text("", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    tree = _project_tree(tmp_path, depth=3, max_entries=200)
+    assert "tests/" in tree
+    assert "tests/test_calc.py" in tree
+    assert "tests/generated/" not in tree
+    assert ".env" not in tree
 
 
 def test_new_nodes_registered() -> None:

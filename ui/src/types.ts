@@ -87,6 +87,13 @@ export interface CredentialSummary {
   updatedAt: string;
 }
 
+export interface LogEntry {
+  nodeId: string;
+  label: string;
+  text: string;
+  time?: string;
+}
+
 export interface AiEventLog {
   stage: string;
   kind: string;
@@ -124,6 +131,7 @@ export type RunEvent =
       type: "log";
       runId: string;
       nodeId?: string;
+      nodeName?: string;
       level: string;
       message: string;
       childRunId?: string;
