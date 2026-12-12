@@ -490,10 +490,32 @@ class Executor:
                     "type": "log",
                     "runId": run.id,
                     "nodeId": node.id,
+                    "nodeName": node.name,
                     "level": level,
                     "message": message,
                 }
             )
+
+        def emit(event: dict[str, Any]) -> None:
+            payload: dict[str, Any] = {
+                "runId": run.id,
+                "nodeId": node.id,
+                "nodeName": node.name,
+            }
+            payload.update(event)
+            payload.setdefault("ts", utcnow())
+            self.bus.publish(payload)
+
+            if event.get("type") == "ai":
+                stage = str(event.get("stage") or "ai")
+                kind = str(event.get("kind") or "status")
+                text = str(event.get("text") or "")
+                if len(text) > 500:
+                    text = text[:500] + "…"
+                stamp = str(payload.get("ts") or "")
+                time_part = stamp[11:19] if len(stamp) >= 19 else ""
+                prefix = f"[{time_part}] " if time_part else ""
+                node_run.logs.append(f"{prefix}AI {stage}/{kind}: {text}")
 
         context = NodeContext(
             workflow=workflow,
@@ -505,6 +527,7 @@ class Executor:
             run_id=run.id,
             log=log,
             get_node_items=get_node_items,
+            emit=emit,
             cancel_event=cancel,
             raw_params=dict(node.parameters or {}),
             scope=scope,

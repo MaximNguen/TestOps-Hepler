@@ -87,10 +87,37 @@ export interface CredentialSummary {
   updatedAt: string;
 }
 
+export interface LogEntry {
+  nodeId: string;
+  label: string;
+  text: string;
+  time?: string;
+}
+
+export interface AiEventLog {
+  stage: string;
+  kind: string;
+  text: string;
+  ts: string;
+  elapsedMs?: number;
+}
+
 export type RunEvent =
   | { type: "snapshot"; run: Run }
   | { type: "run.start"; run: Run }
   | { type: "run.end"; run: Run }
+  | {
+      type: "ai";
+      runId: string;
+      nodeId: string;
+      nodeName?: string;
+      stage?: string;
+      kind?: string;
+      text?: string;
+      ts?: string;
+      elapsedMs?: number;
+      childRunId?: string;
+    }
   | {
       type: "node.start";
       runId: string;
@@ -104,6 +131,7 @@ export type RunEvent =
       type: "log";
       runId: string;
       nodeId?: string;
+      nodeName?: string;
       level: string;
       message: string;
       childRunId?: string;

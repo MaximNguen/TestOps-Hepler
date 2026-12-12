@@ -2,6 +2,8 @@ import { useState } from "react";
 import { workflowExamples } from "../examples/workflows";
 
 const EXAMPLE_PURPOSE: Record<string, string> = {
+  "pr-testgen":
+    "Полный цикл: PR/дифф → тест-кейсы → автотесты → прогон → отчёт.",
   "results-report":
     "Быстро получить понятный отчёт по результатам тестов без ручного копирования.",
   "listener-pytest":

@@ -44,6 +44,9 @@ data/
 *.db-shm
 
 
+# Generated autotests (created by the PR -> autotests pipeline)
+**/tests/generated/
+
 # Secrets and local configuration
 .env
 .env.*

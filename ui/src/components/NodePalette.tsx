@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { NodeCatalogEntry } from "../types";
+import { useI18n } from "../i18n";
 
 const GROUP_LABELS: Record<string, string> = {
   trigger: "Triggers",
@@ -16,6 +17,7 @@ interface NodePaletteProps {
 }
 
 export function NodePalette({ catalog, onAdd }: NodePaletteProps) {
+  const { t, groupName, nodeName } = useI18n();
   const [query, setQuery] = useState("");
 
   const groups = useMemo(() => {
@@ -24,23 +26,24 @@ export function NodePalette({ catalog, onAdd }: NodePaletteProps) {
       if (!needle) return true;
       return (
         entry.displayName.toLowerCase().includes(needle) ||
+        nodeName(entry.type, entry.displayName).toLowerCase().includes(needle) ||
         entry.type.toLowerCase().includes(needle) ||
         entry.description.toLowerCase().includes(needle)
       );
     });
     return GROUP_ORDER.map((group) => ({
       group,
-      label: GROUP_LABELS[group] ?? group,
+      label: groupName(group, GROUP_LABELS[group] ?? group),
       entries: filtered.filter((entry) => entry.group === group),
     })).filter((section) => section.entries.length > 0);
-  }, [catalog, query]);
+  }, [catalog, query, groupName, nodeName]);
 
   return (
     <section className="palette">
-      <h3>Nodes</h3>
+      <h3>{t("palette.title")}</h3>
       <input
         className="field-input"
-        placeholder="Search nodes…"
+        placeholder={t("palette.search")}
         value={query}
         onChange={(event) => setQuery(event.target.value)}
       />
@@ -54,7 +57,9 @@ export function NodePalette({ catalog, onAdd }: NodePaletteProps) {
               onClick={() => onAdd(entry.type)}
               title={entry.description}
             >
-              <span className="palette-item-title">{entry.displayName}</span>
+              <span className="palette-item-title">
+                {nodeName(entry.type, entry.displayName)}
+              </span>
               <span className="palette-item-type">{entry.type}</span>
             </button>
           ))}

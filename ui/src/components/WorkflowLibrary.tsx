@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Workflow } from "../types";
+import { useI18n } from "../i18n";
+import { exportWorkflowFile } from "../exportWorkflow";
 
 interface WorkflowLibraryProps {
   workflows: Workflow[];
@@ -11,18 +13,6 @@ interface WorkflowLibraryProps {
   onBack: () => void;
 }
 
-function downloadWorkflow(workflow: Workflow) {
-  const blob = new Blob([JSON.stringify(workflow, null, 2)], {
-    type: "application/json",
-  });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `${workflow.name.replace(/[^a-z0-9_-]+/gi, "-").toLowerCase()}.json`;
-  anchor.click();
-  URL.revokeObjectURL(url);
-}
-
 export function WorkflowLibrary({
   workflows,
   currentWorkflowId,
@@ -32,6 +22,7 @@ export function WorkflowLibrary({
   onSaveAsCopy,
   onBack,
 }: WorkflowLibraryProps) {
+  const { t } = useI18n();
   const [saving, setSaving] = useState(false);
   const [savingCopy, setSavingCopy] = useState(false);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
@@ -52,7 +43,7 @@ export function WorkflowLibrary({
     try {
       const saved = await onSaveCurrent();
       if (saved) {
-        setSavedMessage(`Changes applied: ${saved.name}`);
+        setSavedMessage(t("lib.changesApplied", { name: saved.name }));
       }
     } finally {
       setSaving(false);
@@ -65,7 +56,7 @@ export function WorkflowLibrary({
     try {
       const saved = await onSaveAsCopy();
       if (saved) {
-        setSavedMessage(`Workflow saved: ${saved.name}`);
+        setSavedMessage(t("lib.savedAs", { name: saved.name }));
       }
     } finally {
       setSavingCopy(false);
@@ -76,11 +67,8 @@ export function WorkflowLibrary({
     <div className="library-page">
       <header className="library-header">
         <div>
-          <h1>My workflows</h1>
-          <p>
-            Сохранённые workflow со всеми нодами, связями и параметрами.
-            Откройте для редактирования или выгрузите JSON.
-          </p>
+          <h1>{t("lib.title")}</h1>
+          <p>{t("lib.desc")}</p>
         </div>
         <div className="library-header-actions">
           <button
@@ -88,16 +76,16 @@ export function WorkflowLibrary({
             disabled={saving || !currentWorkflowId}
             onClick={() => void saveCurrent()}
           >
-            {saving ? "Saving…" : "Save"}
+            {saving ? t("lib.saving") : t("lib.save")}
           </button>
           <button
             disabled={savingCopy || !currentWorkflowId}
             onClick={() => void saveCopy()}
-            title="Save a copy with all settings"
+            title={t("lib.saveCopyTitle")}
           >
-            {savingCopy ? "Saving…" : "Save workflow"}
+            {savingCopy ? t("lib.saving") : t("lib.saveWorkflow")}
           </button>
-          <button onClick={onBack}>Back to editor</button>
+          <button onClick={onBack}>{t("lib.back")}</button>
         </div>
       </header>
 
@@ -118,7 +106,7 @@ export function WorkflowLibrary({
               <div className="library-card-head">
                 <h2>{workflow.name}</h2>
                 <span className={`status-pill ${workflow.active ? "success" : ""}`}>
-                  {workflow.active ? "active" : "inactive"}
+                  {workflow.active ? t("lib.active") : t("lib.inactive")}
                 </span>
               </div>
 
@@ -127,10 +115,14 @@ export function WorkflowLibrary({
               )}
 
               <div className="library-meta">
-                <span>{workflow.nodes.length} nodes</span>
-                <span>{workflow.connections.length} connections</span>
                 <span>
-                  updated{" "}
+                  {workflow.nodes.length} {t("lib.nodes")}
+                </span>
+                <span>
+                  {workflow.connections.length} {t("lib.connections")}
+                </span>
+                <span>
+                  {t("lib.updated")}{" "}
                   {workflow.updatedAt
                     ? new Date(workflow.updatedAt).toLocaleString()
                     : "—"}
@@ -139,7 +131,7 @@ export function WorkflowLibrary({
 
               <div className="library-triggers">
                 {triggers.length === 0 ? (
-                  <span className="library-trigger">no trigger</span>
+                  <span className="library-trigger">{t("lib.noTrigger")}</span>
                 ) : (
                   triggers.map((node) => (
                     <span className="library-trigger" key={node.id}>
@@ -150,18 +142,20 @@ export function WorkflowLibrary({
               </div>
 
               <div className="library-actions">
-                <button onClick={() => onOpen(workflow)}>Open</button>
-                <button onClick={() => downloadWorkflow(workflow)}>Export JSON</button>
+                <button onClick={() => onOpen(workflow)}>{t("lib.open")}</button>
+                <button onClick={() => exportWorkflowFile(workflow)}>
+                  {t("lib.export")}
+                </button>
                 <button
                   className="danger"
                   onClick={() => void onDelete(workflow.id)}
                 >
-                  Delete
+                  {t("lib.delete")}
                 </button>
               </div>
 
               <details className="library-details">
-                <summary>All settings (JSON)</summary>
+                <summary>{t("lib.settings")}</summary>
                 <pre>{JSON.stringify(workflow, null, 2)}</pre>
               </details>
             </article>
@@ -170,10 +164,7 @@ export function WorkflowLibrary({
       </div>
 
       {sorted.length === 0 && (
-        <div className="library-empty">
-          Пока нет сохранённых workflow. Вернитесь в редактор и нажмите Save
-          workflow.
-        </div>
+        <div className="library-empty">{t("lib.empty")}</div>
       )}
     </div>
   );

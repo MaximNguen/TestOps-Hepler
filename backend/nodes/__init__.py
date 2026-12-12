@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import ai, core, publish, qa, triggers
+from . import ai, core, pr, publish, qa, triggers
 
 _registered = False
 
@@ -13,5 +13,6 @@ def register_all() -> None:
     core.register_nodes()
     qa.register_nodes()
     ai.register_nodes()
+    pr.register_nodes()
     publish.register_nodes()
     _registered = True

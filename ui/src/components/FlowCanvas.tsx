@@ -33,6 +33,7 @@ interface FlowNodeData extends Record<string, unknown> {
   status: string;
   outputs: string[];
   error: string;
+  aiActive: boolean;
   onRetry?: (nodeId: string) => void;
 }
 
@@ -45,6 +46,7 @@ function FlowNode({ data, selected, id }: NodeProps) {
         `group-${node.group}`,
         `status-${node.status}`,
         node.disabled ? "is-disabled" : "",
+        node.aiActive ? "ai-active" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
@@ -63,6 +65,11 @@ function FlowNode({ data, selected, id }: NodeProps) {
         </button>
       )}
       {!node.isTrigger && <Handle type="target" position={Position.Left} id="in" />}
+      {node.aiActive && (
+        <span className="flow-node-ai-badge" title="AI is working in this node">
+          AI
+        </span>
+      )}
       <div className="flow-node-head">
         <span className="flow-node-dot" />
         <span className="flow-node-title">{node.label}</span>
@@ -107,6 +114,7 @@ interface FlowCanvasProps {
   workflow: Workflow;
   catalog: NodeCatalogEntry[];
   run: Run | null;
+  aiActiveNodeIds: string[];
   selectedNodeId: string | null;
   onSelectNode: (id: string | null) => void;
   onNodeMove: (id: string, position: { x: number; y: number }) => void;
@@ -123,6 +131,7 @@ function makeNode(
   node: WorkflowNode,
   catalogMap: Map<string, NodeCatalogEntry>,
   run: Run | null,
+  aiActiveNodeIds: Set<string>,
   selectedNodeId: string | null,
   onRetryNode: (nodeId: string) => void,
   position?: { x: number; y: number },
@@ -138,6 +147,7 @@ function makeNode(
     status: nodeRun?.status ?? "idle",
     outputs: definition?.outputs ?? ["main"],
     error: nodeRun?.error ?? "",
+    aiActive: aiActiveNodeIds.has(node.id),
     onRetry: onRetryNode,
   };
   return {
@@ -168,6 +178,7 @@ export function FlowCanvas({
   workflow,
   catalog,
   run,
+  aiActiveNodeIds,
   selectedNodeId,
   onSelectNode,
   onNodeMove,
@@ -182,11 +193,12 @@ export function FlowCanvas({
     () => new Map(catalog.map((entry) => [entry.type, entry])),
     [catalog],
   );
+  const aiActiveSet = useMemo(() => new Set(aiActiveNodeIds), [aiActiveNodeIds]);
 
   useEffect(() => {
     setNodes(
       workflow.nodes.map((node) =>
-        makeNode(node, catalogMap, run, selectedNodeId, onRetryNode),
+        makeNode(node, catalogMap, run, aiActiveSet, selectedNodeId, onRetryNode),
       ),
     );
     setEdges(workflow.connections.map(toEdge));
@@ -202,6 +214,7 @@ export function FlowCanvas({
           node,
           catalogMap,
           run,
+          aiActiveSet,
           selectedNodeId,
           onRetryNode,
           byId.get(node.id)?.position ?? node.position,
@@ -209,7 +222,7 @@ export function FlowCanvas({
       );
     });
     setEdges(workflow.connections.map(toEdge));
-  }, [workflow, catalogMap, run, selectedNodeId, onRetryNode]);
+  }, [workflow, catalogMap, run, aiActiveSet, selectedNodeId, onRetryNode]);
 
   const handleNodesChange = useCallback(
     (changes: NodeChange[]) => {

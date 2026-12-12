@@ -1,0 +1,74 @@
+{
+  "id": "sample-project-tests",
+  "name": "Sample project: run autotests -> report",
+  "description": "Runs the autotests of examples/sample_project, summarizes results and publishes a Markdown report.",
+  "active": true,
+  "nodes": [
+    {
+      "id": "trigger",
+      "type": "trigger.manual",
+      "name": "Manual trigger",
+      "position": { "x": 80, "y": 220 },
+      "parameters": {
+        "sample": { "env": "demo", "project": "sample_project" }
+      }
+    },
+    {
+      "id": "run",
+      "type": "qa.runTests",
+      "name": "Run autotests",
+      "position": { "x": 360, "y": 220 },
+      "parameters": {
+        "framework": "pytest",
+        "command": "",
+        "testsDir": "tests",
+        "projectRoot": "C:\\Users\\fodit\\Desktop\\QA Projects\\custom_n8n\\examples\\sample_project",
+        "extraArgs": "",
+        "timeoutSeconds": 0
+      }
+    },
+    {
+      "id": "summary",
+      "type": "ai.summarizeResults",
+      "name": "Summarize test results",
+      "position": { "x": 640, "y": 220 },
+      "parameters": {
+        "useAi": false,
+        "language": "ru",
+        "provider": "opencode",
+        "credentialId": "",
+        "baseUrl": "",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "agent": "plan",
+        "opencodeBin": ""
+      }
+    },
+    {
+      "id": "report",
+      "type": "qa.report",
+      "name": "Build QA report",
+      "position": { "x": 920, "y": 220 },
+      "parameters": {
+        "title": "Sample project: autotests report"
+      }
+    },
+    {
+      "id": "publish",
+      "type": "qa.publish",
+      "name": "Save report",
+      "position": { "x": 1200, "y": 220 },
+      "parameters": {
+        "channel": "file",
+        "credentialId": "",
+        "title": "",
+        "path": "data/reports/sample-project-report.md"
+      }
+    }
+  ],
+  "connections": [
+    { "from": "trigger", "to": "run", "output": "main" },
+    { "from": "run", "to": "summary", "output": "main" },
+    { "from": "summary", "to": "report", "output": "main" },
+    { "from": "report", "to": "publish", "output": "main" }
+  ]
+}
